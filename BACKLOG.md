@@ -17,18 +17,10 @@ Ideas for later versions, roughly in order. Nothing here is promised.
 - [ ] Rename, delete and new folder.
 - [ ] Option to hide the names of encrypted files and folders.
 
-## Later
-
-- [ ] **Cloud archive**: archive locally, then upload to storage of the user's choice.
-  - Start with S3-compatible object storage, which many providers offer, then
-    add others such as Azure and Google Cloud behind the same interface.
-  - Always encrypt before upload. The provider must never see readable data.
-  - Keep access keys in the system's own password store, never in a plain file.
-  - Resume interrupted uploads, and verify the upload before offering to delete
-    anything local.
-  - Restoring matters as much as uploading: browse, download and decrypt.
-
 ## Decided against
 
 - **Paid code signing.** The program is free, so the yearly cost is not justified.
   The README explains the warnings instead.
+- **Uploading to cloud storage.** Rasher Crypt stays offline and never handles
+  account keys. Its encrypted files and pieces can be uploaded with any
+  provider's own app.
