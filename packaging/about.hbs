@@ -1,0 +1,14 @@
+Rasher Crypt includes the open-source libraries and fonts below. Thank you to the
+people who wrote them. The source code of each library is at the address shown.
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}  {{#if crate.repository}}{{{crate.repository}}}{{else}}https://crates.io/crates/{{{crate.name}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

@@ -1,0 +1,105 @@
+# Makes a draft release that only the owner can see. Nothing is public until
+# someone presses Publish on the Releases page.
+#
+# To use: set the version in Cargo.toml, push, then Actions > Release > Run workflow.
+name: Release
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Pack
+        run: |
+          mkdir rasher-crypt
+          cp target/release/rasher-crypt README.md LICENSE THIRD-PARTY-LICENSES.txt rasher-crypt/
+          tar -czf rasher-crypt-linux.tar.gz rasher-crypt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rasher-crypt-linux
+          path: rasher-crypt-linux.tar.gz
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    env:
+      # So that the Visual C++ runtime does not have to be installed.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Pack
+        shell: bash
+        run: |
+          mkdir rasher-crypt
+          cp target/release/rasher-crypt.exe README.md LICENSE THIRD-PARTY-LICENSES.txt rasher-crypt/
+          7z a rasher-crypt-windows.zip rasher-crypt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rasher-crypt-windows
+          path: rasher-crypt-windows.zip
+          if-no-files-found: error
+
+  mac:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked
+      - name: Build for Apple and Intel processors
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Pack
+        run: |
+          app="rasher-crypt/Rasher Crypt.app"
+          mkdir -p "$app/Contents/MacOS"
+          lipo -create -output "$app/Contents/MacOS/rasher-crypt" target/*-apple-darwin/release/rasher-crypt
+          # Apple wants plain numbers here, so "-beta.1" is left off.
+          version=$(sed -n 's/^version = "\([0-9.]*\).*/\1/p' Cargo.toml | head -1)
+          sed "s/@VERSION@/$version/" packaging/Info.plist > "$app/Contents/Info.plist"
+          # An unnamed signature. Apple processors refuse to run a program without one.
+          codesign --force --sign - "$app"
+          codesign --verify --strict "$app"
+          cp README.md LICENSE THIRD-PARTY-LICENSES.txt rasher-crypt/
+          ditto -c -k --keepParent rasher-crypt rasher-crypt-mac.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rasher-crypt-mac
+          path: rasher-crypt-mac.zip
+          if-no-files-found: error
+
+  draft:
+    needs: [linux, windows, mac]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - name: Make the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if gh release view "v$version" > /dev/null 2>&1; then
+            echo "::error::There already is a release for $version. Delete the draft, or raise the version."
+            exit 1
+          fi
+          cd files
+          sha256sum rasher-crypt-* | tee SHA256SUMS.txt
+          # Not marked as a pre-release: GitHub's "latest" download links skip those.
+          gh release create "v$version" --draft --target "$GITHUB_SHA" \
+            --title "Rasher Crypt $version" --notes-file ../packaging/release-notes.md ./*

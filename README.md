@@ -5,10 +5,19 @@ files and folders. Runs on Linux, Windows and macOS.
 
 We wrote this tool for ourselves and are making it available to everyone for free.
 
-> **Early release.** This program is new and has not had an independent security
+> **Beta.** This program is new and has not had an independent security
 > review. It is tested on Linux. On Windows and macOS it passes compile checks but
 > has not been run yet. Try it on copies first, and keep a backup of anything
 > important.
+
+## Download
+
+Ready-made copies for Windows, macOS and Linux are on the
+[Releases page](https://github.com/unclebucklarson/rasher-crypt/releases) as soon as
+a version is published. Unpack the file and start the program; there is nothing to
+install. Needs Windows 10, macOS 11, or a Linux from 2024 (such as Ubuntu 24.04) or newer.
+
+`SHA256SUMS.txt` lets you check that a download arrived undamaged.
 
 ## Build and run
 

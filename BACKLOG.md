@@ -6,8 +6,8 @@ Ideas for later versions, roughly in order. Nothing here is promised.
 
 - [ ] Run and test on real Windows and macOS computers.
 - [ ] Build Linux, Windows and macOS versions automatically on GitHub, with
-      tests and checksums. (Set up as plain builds; not yet proven to work.)
-- [ ] Include the license notices of the libraries and fonts we ship.
+      tests and checksums. (Set up; not yet proven to work.)
+- [x] Include the license notices of the libraries and fonts we ship.
 - [ ] Check dependencies for known security problems on every build.
 
 ## Next
