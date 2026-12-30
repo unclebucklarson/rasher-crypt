@@ -51,6 +51,8 @@ fn listed(h: &Harness<'static, Lazy>) -> Vec<String> {
 fn dialog_text(h: &Harness<'static, Lazy>) -> String {
     match &app(h).dialog {
         Some(Dialog::Message { text, .. }) => text.clone(),
+        Some(Dialog::Confirm { shown, .. }) => format!("confirm, shown={shown}"),
+        Some(Dialog::File(_)) => "file dialog".into(),
         Some(Dialog::Pack(_)) => "pack dialog".into(),
         Some(Dialog::Password(d)) => format!("password dialog: {}", d.error),
         None => String::new(),
@@ -78,6 +80,7 @@ fn encrypt_and_decrypt_by_clicking() {
     type_into(&mut h, "Type it again:", "e");
     click(&mut h, "Delete the original after checking the encrypted copy");
     click(&mut h, "OK");
+    click(&mut h, "Skip");
     finish(&mut h);
     assert_eq!(dialog_text(&h), "");
     assert_eq!(listed(&h), ["notes.txt.age"]);
@@ -88,7 +91,7 @@ fn encrypt_and_decrypt_by_clicking() {
     click(&mut h, "OK");
     finish(&mut h);
     assert!(dialog_text(&h).contains("Wrong password"));
-    click(&mut h, "OK");
+    click(&mut h, "Cancel");
     assert_eq!(listed(&h), ["notes.txt.age"]);
 
     click(&mut h, "notes.txt.age");
@@ -125,7 +128,7 @@ fn enter_means_ok_even_on_a_checkbox() {
     click(&mut h, "Encrypt");
     type_into(&mut h, "Password:", "p");
     type_into(&mut h, "Type it again:", "p");
-    for key in [Key::Tab, Key::Tab, Key::Space, Key::Enter] {
+    for key in [Key::Tab, Key::Tab, Key::Tab, Key::Space, Key::Enter, Key::Enter, Key::Enter] {
         h.key_press(key);
         h.run_steps(3);
     }
@@ -270,11 +273,11 @@ fn compress_with_password_and_open_again() {
     type_into(&mut h, "Type it again:", "p");
     click(&mut h, "Delete the original after checking the new copy");
     click(&mut h, "OK");
+    click(&mut h, "Skip");
     finish(&mut h);
     assert_eq!(dialog_text(&h), "");
     assert_eq!(listed(&h), ["Archive.rasher"]);
-    h.key_press(Key::Enter);
-    h.run_steps(3);
+    click(&mut h, "Decrypt");
     type_into(&mut h, "Password:", "p");
     click(&mut h, "OK");
     finish(&mut h);
@@ -312,4 +315,151 @@ fn tab_and_space_cannot_close_a_dialog() {
             click(&mut h, "Compress");
         }
     }
+}
+
+#[test]
+fn peek_edit_save_and_lock() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("diary.txt"), "one").unwrap();
+    let mut h = harness(t.path());
+    click(&mut h, "diary.txt");
+    click(&mut h, "Encrypt");
+    type_into(&mut h, "Password:", "p");
+    type_into(&mut h, "Type it again:", "p");
+    click(&mut h, "Hide the name (the file will be called \"Locked\")");
+    click(&mut h, "Delete the original after checking the encrypted copy");
+    click(&mut h, "OK");
+    click(&mut h, "Skip");
+    finish(&mut h);
+    assert_eq!(listed(&h), ["Locked.folder.tgz.age"]);
+
+    for (edit, expect) in [(None, "one"), (Some("two"), "one"), (None, "two")] {
+        // Enter, like a double click, peeks rather than decrypts.
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+        type_into(&mut h, "Password:", "p");
+        click(&mut h, "OK");
+        finish(&mut h);
+        let top = app(&h).peek.as_ref().unwrap().view.top.clone();
+        assert_eq!(fs::read_to_string(&top).unwrap(), expect);
+        assert_eq!(listed(&h), ["Locked.folder.tgz.age"]);
+        if let Some(text) = edit {
+            fs::write(&top, text).unwrap();
+        }
+        click(&mut h, "Lock");
+        finish(&mut h);
+        if edit.is_some() {
+            assert!(top.exists(), "changes are never thrown away unasked");
+            click(&mut h, "Save");
+            finish(&mut h);
+        }
+        assert!(app(&h).peek.is_none());
+        assert!(!top.exists());
+    }
+}
+
+#[test]
+fn new_folder_rename_and_delete() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("a.txt"), "x").unwrap();
+    let mut h = harness(t.path());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    h.run_steps(4);
+    click(&mut h, "OK");
+    assert_eq!(listed(&h), ["New Folder", "a.txt"]);
+
+    let rename_to = |h: &mut Harness<'static, Lazy>, name: &str| {
+        h.key_press(Key::F2);
+        h.run_steps(4);
+        if let Some(Dialog::File(FileDialog::Name { text, .. })) = &mut h.state_mut().0.as_mut().unwrap().dialog {
+            *text = name.into();
+        }
+        h.run_steps(2);
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+    };
+    rename_to(&mut h, "Papers");
+    assert_eq!(listed(&h), ["Papers", "a.txt"]);
+    rename_to(&mut h, "a.txt");
+    h.get_by_label("Something with that name already exists here.");
+    click(&mut h, "Cancel");
+    assert_eq!(fs::read(t.path().join("a.txt")).unwrap(), b"x");
+
+    // The folder is still selected.
+    h.key_press(Key::Delete);
+    h.run_steps(3);
+    click(&mut h, "Cancel");
+    assert_eq!(listed(&h).len(), 2);
+    h.key_press(Key::Delete);
+    h.run_steps(3);
+    click(&mut h, "Delete for good, not to the trash");
+    click(&mut h, "OK");
+    finish(&mut h);
+    assert_eq!(listed(&h), ["a.txt"]);
+}
+
+/// Type a password with the same slip twice, get shown it, and rescue it later.
+#[test]
+fn a_repeated_slip_can_be_caught_or_rescued() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("a.txt"), "secret").unwrap();
+    let mut h = harness(t.path());
+    click(&mut h, "a.txt");
+    click(&mut h, "Encrypt");
+    type_into(&mut h, "Password:", "nkyw eucwe"); // "blue river", left and right hands off
+    type_into(&mut h, "Type it again:", "nkyw eucwe");
+    click(&mut h, "Delete the original after checking the encrypted copy");
+    click(&mut h, "OK");
+    assert_eq!(dialog_text(&h), "confirm, shown=false");
+    assert!(h.query_by_label("nkyw eucwe").is_none());
+    click(&mut h, "Show it");
+    h.get_by_label("nkyw eucwe");
+    click(&mut h, "Go back");
+    assert!(dialog_text(&h).starts_with("password dialog"));
+
+    // Suppose they did not notice. Use a slip that both hands make.
+    if let Some(Dialog::Password(d)) = &mut h.state_mut().0.as_mut().unwrap().dialog {
+        *d.password = "BLUE RIVER".into();
+        *d.again = "BLUE RIVER".into();
+    }
+    h.run_steps(2);
+    click(&mut h, "OK");
+    click(&mut h, "Show it");
+    click(&mut h, "Yes, that is right");
+    finish(&mut h);
+    assert_eq!(listed(&h), ["a.txt.age"]);
+
+    click(&mut h, "Decrypt");
+    type_into(&mut h, "Password:", "blue river");
+    click(&mut h, "OK");
+    finish(&mut h);
+    assert!(dialog_text(&h).contains("Wrong password"));
+    click(&mut h, "Try common typing slips");
+    finish(&mut h);
+    match &app(&h).dialog {
+        Some(Dialog::Password(d)) => assert!(d.note.contains("Caps Lock was on"), "{} {}", d.note, d.error),
+        _ => panic!("no password dialog"),
+    }
+    click(&mut h, "OK");
+    finish(&mut h);
+    assert_eq!(fs::read(t.path().join("a.txt")).unwrap(), b"secret");
+}
+
+#[test]
+fn caps_lock_is_noticed() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("a.txt"), "x").unwrap();
+    let mut h = harness(t.path());
+    click(&mut h, "a.txt");
+    click(&mut h, "Encrypt");
+    type_into(&mut h, "Password:", "A");
+    h.get_by_label("Caps Lock seems to be on.");
+    type_into(&mut h, "Password:", "a");
+    assert!(h.query_by_label("Caps Lock seems to be on.").is_none());
+
+    // It is not carried over to the next window.
+    type_into(&mut h, "Password:", "A");
+    click(&mut h, "Cancel");
+    click(&mut h, "Encrypt");
+    assert!(h.query_by_label("Caps Lock seems to be on.").is_none());
 }

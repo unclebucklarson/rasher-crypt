@@ -5,6 +5,10 @@ fn pw(s: &str) -> SecretString {
     SecretString::from(s.to_owned())
 }
 
+fn encrypt(src: &Path, password: &SecretString, delete: bool, p: &Progress) -> Result<Done> {
+    super::encrypt(src, password, false, delete, p)
+}
+
 fn go() -> Progress {
     Progress::default()
 }
@@ -163,7 +167,7 @@ fn verify_rejects_anything_that_differs() {
     let src = t.path().join("d");
     make_tree(&src);
     let e = encrypt(&src, &pw("p"), false, &go()).unwrap().path;
-    let check = || verify(File::open(&e).unwrap(), &pw("p"), None, &scan(&src, &go()).unwrap(), &go());
+    let check = || verify(File::open(&e).unwrap(), &pw("p"), true, None, &scan(&src, &go()).unwrap(), &go());
     check().unwrap();
     fs::write(src.join("a.txt"), "hellO").unwrap();
     assert!(check().is_err());
@@ -517,4 +521,80 @@ fn too_many_pieces_is_an_error_and_leaves_nothing() {
     let e = split_file(&src, 1024, Cut::Numbered, true, &go()).unwrap_err();
     assert!(e.to_string().contains("larger size"));
     assert_eq!(names(t.path()), ["f.bin"]);
+}
+
+// ---------------------------------------------------------------- hidden names and Peek
+
+#[test]
+fn hidden_names_come_back() {
+    let t = tempfile::tempdir().unwrap();
+    let file = t.path().join("Divorce lawyer.txt");
+    let dir = t.path().join("Medical");
+    fs::write(&file, "secret").unwrap();
+    make_tree(&dir);
+    let before = snapshot(t.path());
+    for p in [&file, &dir] {
+        super::encrypt(p, &pw("p"), true, true, &go()).unwrap();
+    }
+    let hidden = names(t.path());
+    assert_eq!(hidden, ["Locked (2).folder.tgz.age", "Locked.folder.tgz.age"]);
+    for n in hidden {
+        decrypt(&t.path().join(n), &pw("p"), true, &go()).unwrap();
+    }
+    assert_eq!(snapshot(t.path()), before);
+}
+
+/// Peek at a file, a hidden file and a folder: look, change, save, and leave nothing.
+#[test]
+fn peek_shows_saves_and_cleans_up() {
+    for (hide, folder) in [(false, false), (true, false), (false, true)] {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("thing");
+        let inner = |top: &Path| if folder { top.join("a.txt") } else { top.to_path_buf() };
+        if folder {
+            make_tree(&src);
+        } else {
+            fs::write(&src, "hello").unwrap();
+        }
+        let e = super::encrypt(&src, &pw("p"), hide, true, &go()).unwrap().path;
+        let listing = names(t.path());
+
+        let v = View::open(&e, &pw("p"), &go()).unwrap();
+        let top = v.top.clone();
+        assert_eq!(v.name(), "thing");
+        assert_eq!(fs::read(inner(&top)).unwrap(), b"hello");
+        assert_eq!(names(t.path()), listing, "nothing readable appears next to the file");
+        fs::write(top.with_file_name("Thumbs.db"), "junk").unwrap();
+        assert!(!v.changed(&go()).unwrap());
+        v.close().ok().unwrap();
+        assert!(!top.exists());
+
+        let mut v = View::open(&e, &pw("p"), &go()).unwrap();
+        fs::write(inner(&v.top), "changed").unwrap();
+        assert!(v.changed(&go()).unwrap());
+        v.save(&go()).unwrap();
+        assert!(!v.changed(&go()).unwrap());
+        let top = v.top.clone();
+        drop(v);
+        assert!(!top.exists());
+        assert_eq!(names(t.path()), listing);
+        let d = decrypt(&e, &pw("p"), true, &go()).unwrap().path;
+        assert_eq!(fs::read(inner(&d)).unwrap(), b"changed");
+    }
+}
+
+#[test]
+fn peek_never_loses_changes_it_cannot_save() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("a.txt");
+    fs::write(&src, "one").unwrap();
+    let e = encrypt(&src, &pw("p"), true, &go()).unwrap().path;
+    let before = fs::read(&e).unwrap();
+    let mut v = View::open(&e, &pw("p"), &go()).unwrap();
+    fs::write(v.top.with_file_name("saved as.txt"), "new").unwrap();
+    assert!(v.changed(&go()).unwrap());
+    assert!(v.save(&go()).is_err());
+    assert!(v.top.exists());
+    assert_eq!(fs::read(&e).unwrap(), before);
+    assert!(View::open(&e, &pw("wrong"), &go()).is_err());
 }

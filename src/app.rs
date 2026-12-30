@@ -12,7 +12,9 @@ use std::sync::{Arc, atomic::Ordering::Relaxed, mpsc};
 use std::time::SystemTime;
 use zeroize::Zeroizing;
 
+mod files;
 mod pack_dialog;
+use files::{FileDialog, Peek, launch};
 use pack_dialog::PackDialog;
 
 struct Entry {
@@ -46,6 +48,17 @@ enum SortBy {
 enum Mode {
     Encrypt,
     Decrypt,
+    Peek,
+}
+
+impl Mode {
+    fn title(self) -> &'static str {
+        match self {
+            Mode::Encrypt => "Encrypt",
+            Mode::Decrypt => "Decrypt",
+            Mode::Peek => "Peek",
+        }
+    }
 }
 
 struct PasswordDialog {
@@ -54,15 +67,31 @@ struct PasswordDialog {
     password: Zeroizing<String>,
     again: Zeroizing<String>,
     show: bool,
+    hide_name: bool,
     delete: bool,
-    error: &'static str,
+    error: String,
+    /// Good news, such as a password that was found.
+    note: String,
+    /// The password was wrong, so offer to look for typing slips.
+    offer_slips: bool,
+    try_slips: bool,
     fresh: bool,
     cancel_focused: bool,
+}
+
+impl PasswordDialog {
+    /// The new password, if the user should be shown it before the originals go.
+    fn unseen_password(&self) -> Option<&str> {
+        (self.mode == Mode::Encrypt && self.delete && !self.show).then_some(self.password.as_str())
+    }
 }
 
 enum Dialog {
     Password(PasswordDialog),
     Pack(PackDialog),
+    File(FileDialog),
+    /// Look at the password once before the originals are deleted.
+    Confirm { then: Box<Dialog>, shown: bool },
     Message { title: &'static str, text: String, warn: bool },
 }
 
@@ -71,12 +100,23 @@ struct Outcome {
     result: anyhow::Result<Done>,
 }
 
+/// What a background job hands back.
+enum Finished {
+    Items(Vec<Outcome>),
+    Opened(anyhow::Result<Box<ops::View>>),
+    Checked(Box<ops::View>, anyhow::Result<bool>),
+    Saved(Box<ops::View>, anyhow::Result<()>),
+    Slips(anyhow::Result<Option<(Zeroizing<String>, String)>>),
+}
+
 struct Job {
     title: &'static str,
     /// Remind the user that the readable originals still exist.
     originals_kept: bool,
+    /// Shown again if the password turns out to be wrong.
+    retry: Option<PasswordDialog>,
     progress: Arc<Progress>,
-    results: mpsc::Receiver<Vec<Outcome>>,
+    results: mpsc::Receiver<Finished>,
 }
 
 #[derive(Clone, Copy)]
@@ -89,6 +129,10 @@ enum Action {
     Open,
     Encrypt,
     Decrypt,
+    Peek,
+    NewFolder,
+    Rename,
+    Delete,
     Compress,
     Extract,
     Split,
@@ -118,6 +162,7 @@ pub struct App {
     status: String,
     dialog: Option<Dialog>,
     job: Option<Job>,
+    peek: Option<Peek>,
     quitting: bool,
     was_focused: bool,
 }
@@ -150,12 +195,14 @@ impl App {
             status: String::new(),
             dialog: None,
             job: None,
+            peek: None,
             quitting: false,
             was_focused: true,
         };
         if !app.load(dir) {
             app.load(root_dir());
         }
+        app.find_leftovers();
         app
     }
 
@@ -281,7 +328,11 @@ impl App {
             Action::Back => !self.back.is_empty(),
             Action::Forward => !self.forward.is_empty(),
             Action::Up => self.dir.parent().is_some(),
-            Action::Open => self.selected.len() == 1,
+            Action::Open | Action::Rename => self.selected.len() == 1,
+            Action::Delete => any,
+            Action::Peek => {
+                all(|e| ops::is_encrypted(e.whole())) && ops::one_per_set(self.selection()).len() == 1
+            }
             Action::Encrypt => any && !chosen.any(|e| ops::is_encrypted(&e.path)),
             Action::Decrypt => all(|e| ops::is_encrypted(e.whole())),
             Action::Compress => any,
@@ -305,6 +356,10 @@ impl App {
             Action::Open => self.open(ctx),
             Action::Encrypt => self.ask_password(Mode::Encrypt),
             Action::Decrypt => self.ask_password(Mode::Decrypt),
+            Action::Peek => self.ask_password(Mode::Peek),
+            Action::NewFolder => self.ask_new_folder(),
+            Action::Rename => self.ask_rename(),
+            Action::Delete => self.ask_delete(),
             Action::Compress | Action::Split => {
                 let split = matches!(action, Action::Split);
                 self.dialog = Some(Dialog::Pack(PackDialog::new(ctx, self.selection(), split)));
@@ -339,12 +394,12 @@ impl App {
         let Some(path) = self.selection().pop() else { return };
         if path.is_dir() {
             self.go(path);
-        } else if self.can(Action::Decrypt) {
-            self.ask_password(Mode::Decrypt);
+        } else if self.can(Action::Peek) {
+            self.ask_password(Mode::Peek);
         } else if self.can(Action::Join) {
             let next = if self.can(Action::Extract) { Action::Extract } else { Action::Join };
             self.run(next, ctx);
-        } else if let Err(e) = open::that_detached(&path) {
+        } else if let Err(e) = launch(&path) {
             self.message("Cannot open file", e.to_string(), true);
         }
     }
@@ -363,8 +418,12 @@ impl App {
             password: Zeroizing::new(String::with_capacity(256)),
             again: Zeroizing::new(String::with_capacity(256)),
             show: false,
+            hide_name: false,
             delete: false,
-            error: "",
+            error: String::new(),
+            note: String::new(),
+            offer_slips: false,
+            try_slips: false,
             fresh: true,
             cancel_focused: false,
         }));
@@ -377,46 +436,127 @@ impl App {
         originals_kept: bool,
         work: impl FnOnce(&Progress) -> Vec<Outcome> + Send + 'static,
     ) {
+        self.start_job(ctx, title, |progress| Finished::Items(work(progress)));
+        self.job.as_mut().unwrap().originals_kept = originals_kept;
+    }
+
+    fn start_job(
+        &mut self,
+        ctx: &Context,
+        title: &'static str,
+        work: impl FnOnce(&Progress) -> Finished + Send + 'static,
+    ) {
         let progress = Arc::new(Progress::default());
         let (tx, results) = mpsc::channel();
         let (p, ctx) = (progress.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(work(&p));
+            let finished = work(&p);
+            crate::store::job_done();
+            let _ = tx.send(finished);
             ctx.request_repaint();
         });
-        self.job = Some(Job { title, originals_kept, progress, results });
+        self.job = Some(Job { title, originals_kept: false, retry: None, progress, results });
     }
 
     fn start_password_job(&mut self, ctx: &Context, d: PasswordDialog) {
         let secret = SecretString::from(d.password.as_str().to_owned());
-        let PasswordDialog { mode, paths, delete, .. } = d;
+        let (mode, mut paths, delete, hide) = (d.mode, d.paths.clone(), d.delete, d.hide_name);
+        // With several files, some may have worked, so there a plain report is better.
+        let retry = (mode != Mode::Encrypt && paths.len() == 1).then_some(d);
         let (title, kept) = match mode {
             Mode::Encrypt => ("Encrypt", !delete),
             Mode::Decrypt => ("Decrypt", false),
+            Mode::Peek => {
+                let Some(path) = paths.pop() else { return };
+                self.start_job(ctx, "Peek", move |progress| {
+                    Finished::Opened(ops::View::open(&path, &secret, progress).map(Box::new))
+                });
+                self.job.as_mut().unwrap().retry = retry;
+                return;
+            }
         };
         self.start(ctx, title, kept, move |progress| {
             each(paths, progress, |path, progress| match mode {
-                Mode::Encrypt => ops::encrypt(path, &secret, delete, progress),
-                Mode::Decrypt => ops::decrypt(path, &secret, delete, progress),
+                Mode::Encrypt => ops::encrypt(path, &secret, hide, delete, progress),
+                _ => ops::decrypt(path, &secret, delete, progress),
             })
         });
+        self.job.as_mut().unwrap().retry = retry;
+    }
+
+    fn start_slips(&mut self, ctx: &Context, d: PasswordDialog) {
+        let (path, meant) = (d.paths[0].clone(), d.password.clone());
+        self.start_job(ctx, "Finding the password", move |progress| {
+            Finished::Slips(ops::try_slips(&path, &meant, progress))
+        });
+        self.job.as_mut().unwrap().retry = Some(d);
+    }
+
+    /// Back to the password window: the password was wrong, or slips were tried.
+    fn ask_again(&mut self, mut d: PasswordDialog, finished: Finished) {
+        d.error.clear();
+        d.note.clear();
+        d.try_slips = false;
+        d.offer_slips = true;
+        d.fresh = true;
+        match finished {
+            Finished::Slips(Ok(Some((password, why)))) => {
+                d.password = password;
+                d.offer_slips = false;
+                d.note = format!(
+                    "Found it! When this was encrypted, {why}. Tick Show password to see what was \
+                     really typed, and write it down. Choose OK to go on."
+                );
+            }
+            Finished::Slips(Ok(None)) => {
+                d.error = "None of the common slips fit. Check the password above, or try another.".into();
+            }
+            Finished::Slips(Err(e)) => d.error = format!("{e:#}"),
+            _ => d.error = "Wrong password.".into(),
+        }
+        self.dialog = Some(Dialog::Password(d));
     }
 
     fn poll_job(&mut self, ctx: &Context) {
         let Some(job) = &self.job else { return };
-        let outcomes = match job.results.try_recv() {
-            Ok(outcomes) => outcomes,
+        let finished = match job.results.try_recv() {
+            Ok(finished) => finished,
             Err(mpsc::TryRecvError::Empty) => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
                 return;
             }
-            Err(mpsc::TryRecvError::Disconnected) => vec![Outcome {
+            Err(mpsc::TryRecvError::Disconnected) => Finished::Items(vec![Outcome {
                 source: self.dir.clone(),
                 result: Err(anyhow::anyhow!("The operation stopped unexpectedly")),
-            }],
+            }]),
         };
-        let job = self.job.take().unwrap();
+        let mut job = self.job.take().unwrap();
         let cancelled = job.progress.cancel.load(Relaxed);
+        let ask_again = match &finished {
+            Finished::Items(outcomes) => {
+                matches!(outcomes.as_slice(), [Outcome { result: Err(e), .. }] if ops::is_wrong_password(e))
+            }
+            Finished::Opened(Err(e)) => ops::is_wrong_password(e),
+            Finished::Slips(_) => true,
+            _ => false,
+        };
+        if ask_again && !self.quitting && let Some(d) = job.retry.take() {
+            self.ask_again(d, finished);
+            return;
+        }
+        match finished {
+            Finished::Items(outcomes) => self.items_finished(job, outcomes, cancelled),
+            peek => {
+                self.refresh();
+                self.peek_finished(peek, cancelled);
+            }
+        }
+        if self.quitting && self.job.is_none() && self.peek.is_none() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    fn items_finished(&mut self, job: Job, outcomes: Vec<Outcome>, cancelled: bool) {
         let (mut made, mut notes, mut failures) = (vec![], vec![], 0);
         for Outcome { source, result } in outcomes {
             let name = source.file_name().unwrap_or(source.as_os_str()).to_string_lossy().into_owned();
@@ -454,9 +594,6 @@ impl App {
             }
             self.message(job.title, notes.join("\n\n"), true);
         }
-        if self.quitting {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-        }
     }
 
     // ------------------------------------------------------------ drawing
@@ -464,17 +601,20 @@ impl App {
     pub fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         // Closing mid-way would leave a half-written temporary file: cancel, then close.
-        if ctx.input(|i| i.viewport().close_requested())
-            && let Some(job) = &self.job
-        {
-            job.progress.cancel.store(true, Relaxed);
+        // A readable copy has to be locked away first.
+        if ctx.input(|i| i.viewport().close_requested()) && (self.job.is_some() || self.peek.is_some()) {
             self.quitting = true;
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            match &self.job {
+                Some(job) => job.progress.cancel.store(true, Relaxed),
+                None => self.lock_peek(&ctx),
+            }
         }
         self.poll_job(&ctx);
+        watch_caps_lock(&ctx);
 
         let focused = ctx.input(|i| i.focused);
-        let idle = self.dialog.is_none() && self.job.is_none();
+        let idle = self.dialog.is_none() && self.job.is_none() && self.peek.is_none();
         if focused && !self.was_focused && idle && self.dir.is_dir() {
             let status = std::mem::take(&mut self.status);
             self.refresh();
@@ -514,6 +654,10 @@ impl App {
             (Modifiers::COMMAND, Key::A, Action::SelectAll),
             (Modifiers::COMMAND, Key::E, Action::Encrypt),
             (Modifiers::COMMAND, Key::D, Action::Decrypt),
+            (Modifiers::COMMAND, Key::P, Action::Peek),
+            (Modifiers::COMMAND, Key::N, Action::NewFolder),
+            (Modifiers::NONE, Key::F2, Action::Rename),
+            (Modifiers::NONE, Key::Delete, Action::Delete),
             (Modifiers::NONE, Key::Backspace, Action::Up),
             (Modifiers::NONE, Key::F5, Action::Refresh),
         ] {
@@ -557,9 +701,13 @@ impl App {
             ui.menu_button("File", |ui| {
                 ui.set_min_width(170.0);
                 item(ui, "Open", "Enter", Action::Open);
+                item(ui, "New Folder...", "Ctrl+N", Action::NewFolder);
+                item(ui, "Rename...", "F2", Action::Rename);
+                item(ui, "Delete...", "Del", Action::Delete);
                 ui.separator();
                 item(ui, "Encrypt...", "Ctrl+E", Action::Encrypt);
                 item(ui, "Decrypt...", "Ctrl+D", Action::Decrypt);
+                item(ui, "Peek...", "Ctrl+P", Action::Peek);
                 ui.separator();
                 item(ui, "Compress...", "", Action::Compress);
                 item(ui, "Extract", "", Action::Extract);
@@ -597,6 +745,7 @@ impl App {
                 (Icon::Refresh, "Refresh", "Read this folder again", Action::Refresh),
                 (Icon::Encrypt, "Encrypt", "Lock the selected items with a password", Action::Encrypt),
                 (Icon::Decrypt, "Decrypt", "Unlock the selected .age files", Action::Decrypt),
+                (Icon::Peek, "Peek", "Look at an encrypted file, then lock it again", Action::Peek),
                 (Icon::Compress, "Compress", "Pack the selected items, in pieces if you like", Action::Compress),
                 (Icon::Extract, "Extract", "Unpack the selected zip or tar files", Action::Extract),
                 (Icon::Split, "Split", "Cut a file into smaller pieces", Action::Split),
@@ -753,9 +902,18 @@ impl App {
     fn file_list(&mut self, ui: &mut Ui, action: &mut Option<Action>) {
         let area = ui.available_rect_before_wrap();
         // Lies under the rows, so it only gets clicks on empty space.
-        if ui.interact(area, Id::unique("empty space"), Sense::click()).clicked() {
+        let empty = ui.interact(area, Id::unique("empty space"), Sense::click());
+        if empty.clicked() {
             self.selected.clear();
         }
+        empty.context_menu(|ui| {
+            for (label, what) in [("New Folder...", Action::NewFolder), ("Refresh", Action::Refresh)] {
+                if ui.button(label).clicked() {
+                    *action = Some(what);
+                    ui.close();
+                }
+            }
+        });
         let mut sort = None;
         let mut clicked = None;
         let scroll_to = self.scroll_to.take();
@@ -831,12 +989,15 @@ impl App {
                                 ("Open", Action::Open),
                                 ("Encrypt...", Action::Encrypt),
                                 ("Decrypt...", Action::Decrypt),
+                                ("Peek...", Action::Peek),
                                 ("Compress...", Action::Compress),
                                 ("Extract", Action::Extract),
                                 ("Split...", Action::Split),
                                 ("Join pieces", Action::Join),
+                                ("Rename...", Action::Rename),
+                                ("Delete...", Action::Delete),
                             ] {
-                                if matches!(what, Action::Encrypt | Action::Compress | Action::Split) {
+                                if matches!(what, Action::Encrypt | Action::Compress | Action::Split | Action::Rename) {
                                     ui.separator();
                                 }
                                 if ui.add_enabled(self.can(what), Button::new(label)).clicked() {
@@ -887,7 +1048,9 @@ impl App {
             return;
         }
         match self.dialog.take() {
-            None => {}
+            None => self.peek_dialog(ctx),
+            Some(Dialog::File(d)) => self.file_dialog(ctx, d),
+            Some(Dialog::Confirm { then, shown }) => self.confirm_dialog(ctx, then, shown),
             Some(Dialog::Message { title, text, warn }) => {
                 let mut ok = false;
                 let closed = theme::dialog(ctx, title, 420.0, |ui| {
@@ -911,21 +1074,27 @@ impl App {
                 // widgets see it, or it would flip whichever checkbox has the focus.
                 let mut ok = !d.cancel_focused && take_enter(ctx);
                 let mut cancel = false;
-                let title = if d.mode == Mode::Encrypt { "Encrypt" } else { "Decrypt" };
+                let title = d.mode.title();
                 cancel |= theme::dialog(ctx, title, 400.0, |ui| password_form(ui, &mut d, &mut ok, &mut cancel));
+                ok |= d.try_slips;
                 if ok {
                     d.error = match d.mode {
                         _ if d.password.is_empty() => "Please type a password.",
                         Mode::Encrypt if d.password != d.again => "The two passwords are not the same.",
                         _ => "",
-                    };
+                    }
+                    .into();
                 }
                 let go = ok && d.error.is_empty();
                 if go || cancel {
                     forget_typing(ctx);
                 }
-                if go {
-                    self.start_password_job(ctx, d);
+                if go && !cancel {
+                    if d.try_slips {
+                        self.start_slips(ctx, d);
+                    } else {
+                        self.confirm_or_submit(ctx, Dialog::Password(d));
+                    }
                 } else if !cancel {
                     self.dialog = Some(Dialog::Password(d));
                 }
@@ -940,11 +1109,7 @@ impl App {
                 }
                 match (cancel, ok, checked) {
                     (true, ..) => {}
-                    (_, true, Ok(())) => {
-                        let title = d.title();
-                        let (work, reminder) = d.into_work();
-                        self.start(ctx, title, reminder, work);
-                    }
+                    (_, true, Ok(())) => self.confirm_or_submit(ctx, Dialog::Pack(d)),
                     (_, clicked, checked) => {
                         if clicked {
                             d.set_error(checked.err().unwrap_or_default());
@@ -953,6 +1118,86 @@ impl App {
                     }
                 }
             }
+        }
+    }
+}
+
+fn unseen_password(dialog: &Dialog) -> Option<&str> {
+    match dialog {
+        Dialog::Password(d) => d.unseen_password(),
+        Dialog::Pack(d) => d.unseen_password(),
+        _ => None,
+    }
+}
+
+impl App {
+    /// Typing a password twice does not catch the same slip made twice. Before the
+    /// originals go, offer a look at what was really typed.
+    fn confirm_or_submit(&mut self, ctx: &Context, dialog: Dialog) {
+        if unseen_password(&dialog).is_some() {
+            self.dialog = Some(Dialog::Confirm { then: Box::new(dialog), shown: false });
+        } else {
+            self.submit(ctx, dialog);
+        }
+    }
+
+    fn submit(&mut self, ctx: &Context, dialog: Dialog) {
+        match dialog {
+            Dialog::Password(d) => self.start_password_job(ctx, d),
+            Dialog::Pack(d) => {
+                let title = d.title();
+                let (work, reminder) = d.into_work();
+                self.start(ctx, title, reminder, work);
+            }
+            other => self.dialog = Some(other),
+        }
+    }
+
+    fn confirm_dialog(&mut self, ctx: &Context, then: Box<Dialog>, mut shown: bool) {
+        let password = unseen_password(&then).unwrap_or_default();
+        let enter = take_enter(ctx);
+        let (mut go, mut back) = (enter && shown, false);
+        shown |= enter;
+        back |= theme::dialog(ctx, "Check your password", 420.0, |ui| {
+            ui.add(
+                Label::new(
+                    "The original will be deleted, so this password will be the only way back. If your \
+                     fingers slipped the same way both times, you would be locked out.",
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            if shown {
+                ui.label("This is what you typed:");
+                theme::well(ui, Color32::WHITE, |ui| {
+                    ui.set_width(ui.available_width() - 4.0);
+                    // Monospace tells l, I and 1 apart.
+                    let text = RichText::new(password).font(FontId::monospace(16.0));
+                    ui.add(Label::new(text).wrap());
+                });
+                if password.trim() != password {
+                    ui.label("Note: it starts or ends with a space.");
+                }
+            } else {
+                ui.label("Take a look at it, unless someone is watching your screen.");
+            }
+            ui.add_space(12.0);
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                back |= theme::button(ui, "Go back", true).clicked();
+                if shown {
+                    go |= theme::button(ui, "Yes, that is right", true).clicked();
+                } else {
+                    go |= theme::button(ui, "Skip", true).clicked();
+                    shown |= theme::button(ui, "Show it", true).clicked();
+                }
+            });
+        });
+        if back {
+            self.dialog = Some(*then);
+        } else if go {
+            self.submit(ctx, *then);
+        } else {
+            self.dialog = Some(Dialog::Confirm { then, shown });
         }
     }
 }
@@ -974,6 +1219,38 @@ fn forget_typing(ctx: &Context) {
             state.clear_undoer();
         }
     }
+    // Caps Lock may be off again by the next time a password is typed.
+    ctx.data_mut(|d| d.remove::<bool>(Id::unique("caps lock")));
+}
+
+/// Capitals without Shift, or small letters with it, mean that Caps Lock is on.
+fn watch_caps_lock(ctx: &Context) {
+    let on = ctx.input(|i| {
+        let (mut shift, mut on) = (i.modifiers.shift, None);
+        for event in &i.events {
+            match event {
+                Event::Key { modifiers, pressed: true, .. } => shift = modifiers.shift,
+                Event::Text(text) => {
+                    if let [c] = text.as_bytes()
+                        && c.is_ascii_alphabetic()
+                    {
+                        on = Some(c.is_ascii_uppercase() != shift);
+                    }
+                }
+                _ => {}
+            }
+        }
+        on
+    });
+    if let Some(on) = on {
+        ctx.data_mut(|d| d.insert_temp(Id::unique("caps lock"), on));
+    }
+}
+
+fn caps_warning(ui: &mut Ui) {
+    if ui.data(|d| d.get_temp(Id::unique("caps lock"))).unwrap_or(false) {
+        ui.colored_label(theme::ERROR, "Caps Lock seems to be on.");
+    }
 }
 
 fn ok_cancel(ui: &mut Ui, ok: &mut bool, cancel: &mut bool, cancel_focused: &mut bool) {
@@ -991,7 +1268,7 @@ fn password_form(ui: &mut Ui, d: &mut PasswordDialog, ok: &mut bool, cancel: &mu
         [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
         many => format!("{} items", many.len()),
     };
-    ui.add(Label::new(format!("{}: {what}", if encrypting { "Encrypt" } else { "Decrypt" })).truncate());
+    ui.add(Label::new(format!("{}: {what}", d.mode.title())).truncate());
     ui.add_space(8.0);
     let [first, second] = password_ids();
     egui::Grid::new("passwords").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -1010,8 +1287,10 @@ fn password_form(ui: &mut Ui, d: &mut PasswordDialog, ok: &mut bool, cancel: &mu
         }
     });
     ui.add_space(4.0);
+    caps_warning(ui);
     theme::checkbox(ui, &mut d.show, "Show password");
     if encrypting {
+        theme::checkbox(ui, &mut d.hide_name, "Hide the name (the file will be called \"Locked\")");
         theme::checkbox(ui, &mut d.delete, "Delete the original after checking the encrypted copy");
         ui.add_space(6.0);
         ui.add(
@@ -1021,12 +1300,37 @@ fn password_form(ui: &mut Ui, d: &mut PasswordDialog, ok: &mut bool, cancel: &mu
             )
             .wrap(),
         );
-    } else {
+    } else if d.mode == Mode::Decrypt {
         theme::checkbox(ui, &mut d.delete, "Delete the encrypted copy afterwards");
+    } else {
+        ui.add_space(6.0);
+        ui.add(
+            Label::new(
+                "Opens a private temporary copy in its usual program, and deletes the copy when you \
+                 are done. That program may still remember the file name, or keep a copy of its own.",
+            )
+            .wrap(),
+        );
     }
     if !d.error.is_empty() {
         ui.add_space(4.0);
-        ui.colored_label(theme::ERROR, d.error);
+        ui.colored_label(theme::ERROR, &d.error);
+    }
+    if !d.note.is_empty() {
+        ui.add_space(6.0);
+        ui.add(Label::new(&d.note).wrap());
+    }
+    if d.offer_slips {
+        ui.add_space(6.0);
+        ui.add(
+            Label::new(
+                "If you are sure of it, your fingers may have slipped when you encrypted this. Type what \
+                 you meant above, and this tries it with Caps Lock on, hands one key over, and so on.",
+            )
+            .wrap(),
+        );
+        ui.add_space(2.0);
+        d.try_slips = theme::button(ui, "Try common typing slips", true).clicked();
     }
     ui.add_space(10.0);
     ok_cancel(ui, ok, cancel, &mut d.cancel_focused);

@@ -19,7 +19,7 @@ const MAX_PIECES: u64 = 9999;
 /// Anything smaller is surely a mistake, and leaves no room for the header.
 pub const MIN_PIECE: u64 = 1024;
 
-type Hash = [u8; 32];
+pub type Hash = [u8; 32];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cut {
@@ -31,7 +31,7 @@ fn sha(data: &[u8]) -> Hash {
     Sha256::digest(data).into()
 }
 
-fn hash_reader(mut src: impl Read, progress: &Progress) -> io::Result<(Hash, u64)> {
+pub fn hash_reader(mut src: impl Read, progress: &Progress) -> io::Result<(Hash, u64)> {
     let (mut hasher, mut buf, mut len) = (Sha256::new(), vec![0; 1 << 16], 0);
     loop {
         let n = read_full(&mut src, &mut buf)?;

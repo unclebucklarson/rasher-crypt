@@ -291,7 +291,7 @@ pub fn progress_bar(ui: &mut Ui, fraction: f32) {
 #[repr(usize)]
 pub enum Icon {
     Folder, File, LockedFile, LockedFolder, Zip, Drive, Home,
-    Back, Forward, Up, Refresh, Encrypt, Decrypt, Compress, Extract, Warning, Split, Join, Piece, LockedPiece,
+    Back, Forward, Up, Refresh, Encrypt, Decrypt, Compress, Extract, Warning, Split, Join, Piece, LockedPiece, Peek,
 }
 
 pub struct Icons(Vec<TextureHandle>);
@@ -346,7 +346,7 @@ fn pixels(art: &str) -> ColorImage {
 }
 
 /// One per `Icon`, in the same order.
-const ICONS: [&str; 20] = [
+const ICONS: [&str; 21] = [
 // Folder
 "
 ................
@@ -707,6 +707,24 @@ const ICONS: [&str; 20] = [
 .......KYYYYYYK.
 .......KKKKKKKK.
 ................",
+// Peek
+"
+................
+....KKKKK.......
+..KKbbbbbKK.....
+.KbbWWbbbbbK....
+.KbWWbbbbbbK....
+KbbWbbbbbbbbK...
+KbbbbbbbbbbbK...
+KbbbbbbbbbbbK...
+KbbbbbbbbbbbK...
+.KbbbbbbbbbK....
+.KbbbbbbbbbKK...
+..KKbbbbbKKyyK..
+....KKKKK.KyyyK.
+...........KyyyK
+............KyyK
+.............KK.",
 ];
 
 #[test]

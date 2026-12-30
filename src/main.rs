@@ -2,6 +2,7 @@
 
 mod app;
 mod ops;
+mod store;
 mod theme;
 
 use eframe::egui;
@@ -10,7 +11,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([900.0, 600.0])
-            .with_min_inner_size([680.0, 520.0])
+            .with_min_inner_size([760.0, 520.0])
             .with_app_id("rasher-crypt")
             .with_icon(theme::app_icon()),
         ..Default::default()

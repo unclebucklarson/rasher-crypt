@@ -48,6 +48,28 @@ depend on this program to get your files back. With the official `age` tool:
     age -d -o Diary.txt Diary.txt.age
     age -d Taxes.folder.tgz.age | tar xz
 
+Tick *Hide the name* when encrypting and the result is called `Locked` instead. The
+real name is stored inside, and comes back when you decrypt.
+
+### If your fingers slipped
+
+Typing a password twice does not catch the same slip made twice. So before an original
+is deleted, Rasher Crypt offers to show you what you really typed.
+
+If a password you are sure of does not work, *Try common typing slips* tries it as if
+Caps Lock had been on, or a hand had been one key over (on a US keyboard). There is no
+back door involved: it only makes the guesses you could make yourself.
+
+### Peek: look, then lock again
+
+Double-click an encrypted file (or choose *Peek*) to look at it without decrypting it
+for good. A private temporary copy opens in its usual program. Close that program and
+choose *Lock*, and the copy is deleted. If you changed it, you can save the changes
+back into the encrypted file; that is checked before the old version is replaced.
+
+The program you view a file with may keep traces of its own, such as a "recent files"
+list. While a file is open, anyone at your computer can read it.
+
 ### Compressing, with or without pieces
 
 *Compress* can make one file, or pieces of a size you choose, such as small enough
@@ -95,8 +117,22 @@ Never send the password together with the files.
 - **Someone deleting the encrypted files**, or installing a keylogger. Give
   other people their own user account without administrator rights.
 
-If the computer loses power mid-job, a hidden `.rasher-...` file or folder may be
-left behind. It can hold readable data, so delete it.
+## What it stores about you
+
+Only what it needs to clean up after an interruption, in a folder of its own:
+
+|         | Unfinished jobs                              | Peek copies, while open |
+|---------|----------------------------------------------|-------------------------|
+| Linux   | `~/.local/share/rasher-crypt`                | `~/.cache/rasher-crypt` |
+| Windows | `%LOCALAPPDATA%\rasher-crypt`                | `%LOCALAPPDATA%\rasher-crypt` |
+| macOS   | `~/Library/Application Support/rasher-crypt` | `~/Library/Caches/rasher-crypt` |
+
+If the computer loses power or the program crashes, temporary copies may be left behind,
+and they can be readable. The next time you start Rasher Crypt it finds them and offers
+to delete them.
+
+There is no log and no history, on purpose. A list of what you encrypted, and when,
+would tell a snoop where to look. Passwords are never stored.
 
 ## Plans and license
 

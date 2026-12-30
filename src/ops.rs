@@ -9,6 +9,7 @@
 //! Encryption is the standard age format (https://age-encryption.org) with a
 //! password, so files can also be opened with the official `age` tool.
 
+use crate::store::{self, TEMP_PREFIX};
 use age::secrecy::SecretString;
 use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::{OsStr, OsString};
@@ -20,13 +21,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 mod pack;
 mod pieces;
+mod slips;
+mod view;
 
 pub use pack::{PackOptions, Style, join, measure, pack, split_file};
 use pieces::Source;
+pub use slips::try_slips;
+pub use view::View;
 pub use pieces::{Cut, MIN_PIECE, check_name, one_per_set, payload_name};
 
 pub const FILE_SUFFIX: &str = ".age";
 pub const FOLDER_SUFFIX: &str = ".folder.tgz.age";
+
+/// The base name when the real one is hidden. The real name is stored inside.
+const HIDDEN_NAME: &str = "Locked";
 
 /// Cost of turning the password into a key: 2^18 needs 256 MiB and about a second.
 /// Fixed, so a file made on a fast computer still opens on a slow one.
@@ -34,6 +42,11 @@ const WORK_FACTOR: u8 = if cfg!(test) { 10 } else { 18 };
 const MAX_WORK_FACTOR: u8 = 22;
 
 const CANCELLED: &str = "Cancelled";
+const WRONG_PASSWORD: &str = "Wrong password";
+
+pub fn is_wrong_password(e: &anyhow::Error) -> bool {
+    e.root_cause().to_string() == WRONG_PASSWORD
+}
 
 #[derive(Default)]
 pub struct Progress {
@@ -175,17 +188,21 @@ fn split(path: &Path) -> Result<(&Path, &OsStr)> {
 // ---------------------------------------------------------------- temp files
 
 fn temp_file(dir: &Path) -> Result<tempfile::NamedTempFile> {
-    tempfile::Builder::new()
-        .prefix(".rasher-")
+    let tmp = tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
         .tempfile_in(dir)
-        .with_context(|| format!("Cannot write to {}", dir.display()))
+        .with_context(|| format!("Cannot write to {}", dir.display()))?;
+    store::note(tmp.path());
+    Ok(tmp)
 }
 
 fn temp_dir(dir: &Path) -> Result<tempfile::TempDir> {
-    tempfile::Builder::new()
-        .prefix(".rasher-")
+    let tmp = tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
         .tempdir_in(dir)
-        .with_context(|| format!("Cannot write to {}", dir.display()))
+        .with_context(|| format!("Cannot write to {}", dir.display()))?;
+    store::note(tmp.path());
+    Ok(tmp)
 }
 
 /// Flush to disk and give the finished file its real name.
@@ -320,9 +337,11 @@ impl Read for ExactFile<'_> {
 
 // ---------------------------------------------------------------- encrypt
 
+/// With `hide_name` the result is called "Locked", and the real name goes inside.
 pub fn encrypt(
     src: &Path,
     password: &SecretString,
+    hide_name: bool,
     delete_original: bool,
     progress: &Progress,
 ) -> Result<Done> {
@@ -341,27 +360,42 @@ pub fn encrypt(
     refuse_links_on_windows(&items)?;
     progress.start(format!("Encrypting {shown}"), total_size(&items));
 
-    let tmp = temp_file(dir)?;
-    let mut out = encryptor(password, BufWriter::with_capacity(1 << 20, tmp))?;
-    if meta.is_dir() {
-        let gz = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
-        out = write_tar(gz, None, &items, progress)?.finish()?;
-    } else {
-        io::copy(&mut ExactFile::open(src, meta.len(), progress)?, &mut out)?;
-    }
-    let tmp = out.finish()?.into_inner().map_err(|e| e.into_error())?;
+    let tarred = meta.is_dir() || hide_name;
+    let tmp = write_encrypted(temp_file(dir)?, password, tarred, &items, progress)?;
     copy_meta(&meta, tmp.as_file());
 
     if delete_original {
         tmp.as_file().sync_all()?;
         progress.start(format!("Checking {shown}"), tmp.as_file().metadata()?.len());
-        verify(File::open(tmp.path())?, password, None, &items, progress)
+        verify(File::open(tmp.path())?, password, tarred, None, &items, progress)
             .context("The encrypted copy did not pass its check, so nothing was deleted")?;
     }
-    let suffix = if meta.is_dir() { FOLDER_SUFFIX } else { FILE_SUFFIX };
-    let path = publish(tmp, dir, &with_suffix(name, suffix))?;
+    let suffix = if tarred { FOLDER_SUFFIX } else { FILE_SUFFIX };
+    let shown_name = if hide_name { OsStr::new(HIDDEN_NAME) } else { name };
+    let path = publish(tmp, dir, &with_suffix(shown_name, suffix))?;
     let warning = delete_original.then(|| delete_items(&items)).flatten();
     Ok(Done { path, warning })
+}
+
+/// Fill `tmp` with one encrypted file, or with an archive that keeps names as well.
+fn write_encrypted(
+    tmp: tempfile::NamedTempFile,
+    password: &SecretString,
+    tarred: bool,
+    items: &[Item],
+    progress: &Progress,
+) -> Result<tempfile::NamedTempFile> {
+    let mut out = encryptor(password, BufWriter::with_capacity(1 << 20, tmp))?;
+    match items {
+        [Item { abs, kind: Kind::File(len), .. }] if !tarred => {
+            io::copy(&mut ExactFile::open(abs, *len, progress)?, &mut out)?;
+        }
+        _ => {
+            let gz = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
+            out = write_tar(gz, None, items, progress)?.finish()?;
+        }
+    }
+    Ok(out.finish()?.into_inner().map_err(|e| e.into_error())?)
 }
 
 fn refuse_links_on_windows(items: &[Item]) -> Result<()> {
@@ -427,12 +461,13 @@ fn write_tar<W: Write>(
 fn verify(
     encrypted: impl Read,
     password: &SecretString,
+    tarred: bool,
     wrap: Option<&OsStr>,
     items: &[Item],
     progress: &Progress,
 ) -> Result<()> {
     let mut plain = open_encrypted(encrypted, password, progress)?;
-    if let ([Item { abs, kind: Kind::File(_), .. }], None) = (items, wrap) {
+    if let ([Item { abs, kind: Kind::File(_), .. }], false) = (items, tarred) {
         return same_content(&mut plain, abs);
     }
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(plain));
@@ -514,7 +549,7 @@ fn open_encrypted<R: Read>(
 ) -> Result<impl Read> {
     use age::DecryptError as E;
     let explain = |e: E| match e {
-        E::DecryptionFailed | E::KeyDecryptionFailed | E::NoMatchingKeys => anyhow!("Wrong password"),
+        E::DecryptionFailed | E::KeyDecryptionFailed | E::NoMatchingKeys => anyhow!(WRONG_PASSWORD),
         E::InvalidMac => anyhow!("The file is damaged or has been altered"),
         E::InvalidHeader | E::UnknownFormat => anyhow!("This is not a valid encrypted file"),
         E::ExcessiveWork { .. } => anyhow!("This file demands an unreasonable amount of memory to open"),
@@ -548,7 +583,16 @@ pub fn decrypt(
     delete_encrypted: bool,
     progress: &Progress,
 ) -> Result<Done> {
-    let (dir, _) = split(src)?;
+    decrypt_to(src, password, delete_encrypted, split(src)?.0, progress)
+}
+
+fn decrypt_to(
+    src: &Path,
+    password: &SecretString,
+    delete_encrypted: bool,
+    dir: &Path,
+    progress: &Progress,
+) -> Result<Done> {
     let meta = fs::metadata(src)?;
     let source = Source::open(src)?;
     source.check(progress)?;

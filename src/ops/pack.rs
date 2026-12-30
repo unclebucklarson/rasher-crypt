@@ -68,7 +68,7 @@ pub fn pack(sources: &[PathBuf], o: &PackOptions, progress: &Progress) -> Result
         if o.delete {
             let source = Source::open(&made)?;
             progress.start(format!("Checking {}", o.name), source.len());
-            verify(source.reader(), password, wrap, &items, progress).context(NOT_DELETED)?;
+            verify(source.reader(), password, true, wrap, &items, progress).context(NOT_DELETED)?;
         }
     } else {
         let mut bins = None;

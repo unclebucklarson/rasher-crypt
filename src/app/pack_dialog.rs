@@ -84,6 +84,11 @@ impl PackDialog {
         (self.size, self.other) = (OTHER, mb.into());
     }
 
+    /// The new password, if the user should be shown it before the originals go.
+    pub fn unseen_password(&self) -> Option<&str> {
+        (self.protect && self.delete && !self.show).then_some(self.password.as_str())
+    }
+
     pub fn title(&self) -> &'static str {
         if self.split { "Split" } else { "Compress" }
     }
@@ -272,6 +277,7 @@ impl PackDialog {
                         ui.end_row();
                     }
                 });
+                caps_warning(ui);
                 theme::checkbox(ui, &mut self.show, "Show password");
                 ui.add(Label::new("A forgotten password cannot be recovered. Never send it along with the files.").wrap());
             }
