@@ -1,0 +1,219 @@
+use super::*;
+use egui_kittest::{Harness, kittest::Queryable};
+use std::fs;
+
+struct Lazy(Option<App>, PathBuf);
+
+fn harness(dir: &Path) -> Harness<'static, Lazy> {
+    let mut h = Harness::builder().with_size([900.0, 600.0]).with_max_steps(20).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, s: &mut Lazy| {
+            let app = s.0.get_or_insert_with(|| App::new(ui.ctx(), s.1.clone()));
+            app.show(ui);
+        },
+        Lazy(None, dir.to_path_buf()),
+    );
+    h.run_steps(3);
+    h
+}
+
+fn app<'a>(h: &'a Harness<'static, Lazy>) -> &'a App {
+    h.state().0.as_ref().unwrap()
+}
+
+fn click(h: &mut Harness<'static, Lazy>, label: &str) {
+    h.get_by_label(label).click();
+    h.run_steps(3);
+}
+
+fn finish(h: &mut Harness<'static, Lazy>) {
+    for _ in 0..500 {
+        h.step();
+        if app(h).job.is_none() {
+            h.run_steps(3);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("job did not finish");
+}
+
+fn type_into(h: &mut Harness<'static, Lazy>, label: &str, text: &str) {
+    h.get_by_label(label).focus();
+    h.run_steps(2);
+    h.event(Event::Text(text.into()));
+    h.run_steps(2);
+}
+
+fn listed(h: &Harness<'static, Lazy>) -> Vec<String> {
+    app(h).entries.iter().map(|e| e.name.clone()).collect()
+}
+
+fn dialog_text(h: &Harness<'static, Lazy>) -> String {
+    match &app(h).dialog {
+        Some(Dialog::Message { text, .. }) => text.clone(),
+        Some(Dialog::Password(d)) => format!("password dialog: {}", d.error),
+        None => String::new(),
+    }
+}
+
+#[test]
+fn encrypt_and_decrypt_by_clicking() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("notes.txt"), "secret").unwrap();
+    let mut h = harness(t.path());
+
+    // Nothing selected: the button does nothing.
+    click(&mut h, "Encrypt");
+    assert!(app(&h).dialog.is_none());
+
+    click(&mut h, "notes.txt");
+    assert_eq!(app(&h).selected.len(), 1);
+    click(&mut h, "Encrypt");
+    type_into(&mut h, "Password:", "correct horse");
+    type_into(&mut h, "Type it again:", "correct hors");
+    click(&mut h, "OK");
+    assert!(dialog_text(&h).contains("not the same"));
+    assert!(app(&h).job.is_none());
+    type_into(&mut h, "Type it again:", "e");
+    click(&mut h, "Delete the original after checking the encrypted copy");
+    click(&mut h, "OK");
+    finish(&mut h);
+    assert_eq!(dialog_text(&h), "");
+    assert_eq!(listed(&h), ["notes.txt.age"]);
+
+    // The result is left selected, so it can be decrypted straight away.
+    click(&mut h, "Decrypt");
+    type_into(&mut h, "Password:", "wrong");
+    click(&mut h, "OK");
+    finish(&mut h);
+    assert!(dialog_text(&h).contains("Wrong password"));
+    click(&mut h, "OK");
+    assert_eq!(listed(&h), ["notes.txt.age"]);
+
+    click(&mut h, "notes.txt.age");
+    click(&mut h, "Decrypt");
+    type_into(&mut h, "Password:", "correct horse");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    finish(&mut h);
+    assert_eq!(listed(&h), ["notes.txt", "notes.txt.age"]);
+    assert_eq!(fs::read(t.path().join("notes.txt")).unwrap(), b"secret");
+}
+
+#[test]
+fn keeping_the_original_shows_a_reminder() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("a.txt"), "x").unwrap();
+    let mut h = harness(t.path());
+    click(&mut h, "a.txt");
+    click(&mut h, "Encrypt");
+    type_into(&mut h, "Password:", "p");
+    type_into(&mut h, "Type it again:", "p");
+    click(&mut h, "OK");
+    finish(&mut h);
+    assert!(dialog_text(&h).contains("anyone can read them"));
+    assert_eq!(listed(&h), ["a.txt", "a.txt.age"]);
+}
+
+#[test]
+fn enter_means_ok_even_on_a_checkbox() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("a.txt"), "x").unwrap();
+    let mut h = harness(t.path());
+    click(&mut h, "a.txt");
+    click(&mut h, "Encrypt");
+    type_into(&mut h, "Password:", "p");
+    type_into(&mut h, "Type it again:", "p");
+    for key in [Key::Tab, Key::Tab, Key::Space, Key::Enter] {
+        h.key_press(key);
+        h.run_steps(3);
+    }
+    finish(&mut h);
+    assert_eq!(listed(&h), ["a.txt.age"], "the delete box stayed ticked");
+
+    // On Cancel, Enter cancels.
+    click(&mut h, "Decrypt");
+    h.get_by_label("Cancel").focus();
+    h.run_steps(3);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(app(&h).dialog.is_none() && app(&h).job.is_none());
+}
+
+#[test]
+fn compress_and_extract_by_clicking() {
+    let t = tempfile::tempdir().unwrap();
+    fs::create_dir(t.path().join("Pics")).unwrap();
+    fs::write(t.path().join("Pics/1.jpg"), "img").unwrap();
+    let mut h = harness(t.path());
+    click(&mut h, "Pics");
+    click(&mut h, "Compress");
+    finish(&mut h);
+    assert_eq!(listed(&h), ["Pics", "Pics.zip"]);
+    click(&mut h, "Extract");
+    finish(&mut h);
+    assert_eq!(listed(&h), ["Pics", "Pics (2)", "Pics.zip"]);
+    assert_eq!(fs::read(t.path().join("Pics (2)/1.jpg")).unwrap(), b"img");
+}
+
+#[test]
+fn navigation_and_keyboard() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().to_path_buf();
+    fs::create_dir_all(root.join("one/two")).unwrap();
+    for n in ["a", "b", "c"] {
+        fs::write(root.join(n), n).unwrap();
+    }
+    let mut h = harness(&root);
+    assert_eq!(listed(&h), ["one", "a", "b", "c"]);
+    h.key_press(Key::ArrowDown);
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(app(&h).dir, root.join("one"));
+    h.key_press(Key::Backspace);
+    h.run_steps(3);
+    assert_eq!(app(&h).dir, root);
+    assert_eq!(app(&h).selection(), [root.join("one")]);
+    click(&mut h, "Back");
+    assert_eq!(app(&h).dir, root.join("one"));
+    click(&mut h, "Forward");
+    assert_eq!(app(&h).dir, root);
+
+    h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowDown);
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowDown);
+    h.run_steps(2);
+    assert_eq!(app(&h).selected.len(), 2, "selection starts at the first row after Forward");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run_steps(2);
+    assert_eq!(app(&h).selected.len(), 4);
+    click(&mut h, "b");
+    h.get_by_label("a").click_modifiers(Modifiers::COMMAND);
+    h.run_steps(3);
+    assert_eq!(app(&h).selected.len(), 2);
+
+    // Files that disappear must drop out of the selection.
+    fs::remove_file(root.join("a")).unwrap();
+    click(&mut h, "Refresh");
+    assert_eq!(app(&h).selection(), [root.join("b")]);
+}
+
+#[test]
+fn double_click_opens_a_folder() {
+    let t = tempfile::tempdir().unwrap();
+    fs::create_dir(t.path().join("sub")).unwrap();
+    let mut h = harness(t.path());
+    let node = h.get_by_label("sub");
+    node.click();
+    node.click();
+    h.run_steps(4);
+    assert_eq!(app(&h).dir, t.path().join("sub"));
+}
+
+#[test]
+fn sizes_are_grouped() {
+    assert_eq!(format_size(0), "0 KB");
+    assert_eq!(format_size(1), "1 KB");
+    assert_eq!(format_size(1_234_567_890), "1,205,633 KB");
+}

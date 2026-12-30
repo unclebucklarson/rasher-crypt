@@ -1,0 +1,36 @@
+[package]
+name = "rasher-crypt"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/unclebucklarson/rasher-crypt"
+description = "Classic-style file manager that encrypts and compresses files and folders"
+
+[dependencies]
+age = { version = "0.13.0", default-features = false }
+anyhow = "1.0.105"
+chrono = "0.4.46"
+dirs = "7.0.0"
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11", "wayland", "accesskit", "default_fonts", "clipboard"] }
+egui_extras = "0.38.1"
+flate2 = "1.2.0"
+open = "5.4.5"
+tar = "0.4.47"
+tempfile = "3.27.0"
+zeroize = "1.9.2"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs", "chrono"] }
+
+# Only here to switch on window borders for Wayland desktops that do not draw them.
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30.13", default-features = false, features = ["wayland-csd-adwaita", "wayland-dlopen"] }
+
+[dev-dependencies]
+egui_kittest = "0.38.1"
+
+# scrypt and the ciphers are unusably slow without optimisation, even in debug builds
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true
