@@ -1,0 +1,121 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest Ubuntu offered, so the program also runs on older Linux systems.
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo test --locked
+
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-22.04 }
+          - { name: windows-x64, os: windows-latest }
+          - { name: macos-universal, os: macos-latest }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked
+          mkdir -p dist/rasher-crypt
+          cp target/release/rasher-crypt README.md LICENSE dist/rasher-crypt/
+          tar -C dist -czf rasher-crypt-${{ matrix.name }}.tar.gz rasher-crypt
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        env:
+          # Do not require the Visual C++ runtime to be installed.
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo build --release --locked
+          mkdir -p dist/rasher-crypt
+          cp target/release/rasher-crypt.exe README.md LICENSE dist/rasher-crypt/
+          (cd dist && 7z a ../rasher-crypt-${{ matrix.name }}.zip rasher-crypt)
+
+      - name: Build (macOS, Apple and Intel processors in one app)
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+          app="dist/rasher-crypt/Rasher Crypt.app/Contents"
+          mkdir -p "$app/MacOS"
+          lipo -create -output "$app/MacOS/rasher-crypt" \
+            target/aarch64-apple-darwin/release/rasher-crypt \
+            target/x86_64-apple-darwin/release/rasher-crypt
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          sed "s/@VERSION@/$version/" packaging/Info.plist > "$app/Info.plist"
+          # An unnamed ("ad hoc") signature. Apple processors refuse to run without one.
+          codesign --force --sign - "dist/rasher-crypt/Rasher Crypt.app"
+          codesign --verify --strict "dist/rasher-crypt/Rasher Crypt.app"
+          cp README.md LICENSE dist/rasher-crypt/
+          tar -C dist -czf rasher-crypt-${{ matrix.name }}.tar.gz rasher-crypt
+
+      - name: Check that the window opens and stays open
+        run: |
+          case "$RUNNER_OS" in
+            Linux)   run=(xvfb-run -a dist/rasher-crypt/rasher-crypt) ;;
+            Windows) run=(dist/rasher-crypt/rasher-crypt.exe) ;;
+            macOS)   run=("dist/rasher-crypt/Rasher Crypt.app/Contents/MacOS/rasher-crypt") ;;
+          esac
+          "${run[@]}" > run.log 2>&1 &
+          pid=$!
+          sleep 10
+          if kill -0 "$pid" 2>/dev/null; then
+            echo "Still running after 10 seconds"
+            kill "$pid" || true
+          else
+            echo "::error::The program closed by itself"
+            cat run.log
+            exit 1
+          fi
+
+      - name: Checksum
+        run: |
+          f=$(ls rasher-crypt-${{ matrix.name }}.*)
+          if command -v sha256sum > /dev/null; then sha256sum "$f"; else shasum -a 256 "$f"; fi | tee "$f.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rasher-crypt-${{ matrix.name }}
+          path: rasher-crypt-${{ matrix.name }}.*
+          if-no-files-found: error
+          retention-days: 30

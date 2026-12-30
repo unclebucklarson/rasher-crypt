@@ -3,6 +3,8 @@
 A classic-style file manager that encrypts, decrypts, compresses and extracts
 files and folders. Runs on Linux, Windows and macOS.
 
+We wrote this tool for ourselves and are making it available to everyone for free.
+
 > **Early release.** This program is new and has not had an independent security
 > review. It is tested on Linux. On Windows and macOS it passes compile checks but
 > has not been run yet. Try it on copies first, and keep a backup of anything
@@ -18,6 +20,19 @@ The finished program is `target/release/rasher-crypt` (`.exe` on Windows). It is
 a single file you can copy anywhere. Build it once on each system you use.
 
 Run the tests with `cargo test`.
+
+## If Windows or macOS warns you
+
+The program is free, so we do not pay for the certificates that would identify us
+to Windows and macOS. Expect a warning about an unknown or unverified developer
+the first time you open a copy you downloaded. That warning is normal here, but it
+also means your computer cannot tell you who made the file. Only use copies from
+[this project's own page](https://github.com/unclebucklarson/rasher-crypt), or
+build it yourself as described above.
+
+- **Windows:** choose *More info*, then *Run anyway*.
+- **macOS:** try to open it once, then go to *System Settings > Privacy & Security*
+  and choose *Open Anyway*.
 
 ## What it makes
 

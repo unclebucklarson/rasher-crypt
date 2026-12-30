@@ -5,9 +5,8 @@ Ideas for later versions, roughly in order. Nothing here is promised.
 ## Before offering downloads
 
 - [ ] Run and test on real Windows and macOS computers.
-- [ ] Build Linux, Windows and macOS versions automatically on GitHub, with
-      checksums and without the builder's folder paths inside the program.
-- [ ] Sign the Windows and macOS versions.
+- [x] Build Linux, Windows and macOS versions automatically on GitHub, with
+      checksums.
 - [ ] Include the license notices of the libraries and fonts we ship.
 - [ ] Check dependencies for known security problems on every build.
 
@@ -33,3 +32,8 @@ Ideas for later versions, roughly in order. Nothing here is promised.
   - Resume interrupted uploads, and verify the upload before offering to delete
     anything local.
   - Restoring matters as much as uploading: browse, download and decrypt.
+
+## Decided against
+
+- **Paid code signing.** The program is free, so the yearly cost is not justified.
+  The README explains the warnings instead.
