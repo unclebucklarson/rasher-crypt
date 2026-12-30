@@ -12,6 +12,9 @@ use std::sync::{Arc, atomic::Ordering::Relaxed, mpsc};
 use std::time::SystemTime;
 use zeroize::Zeroizing;
 
+mod pack_dialog;
+use pack_dialog::PackDialog;
+
 struct Entry {
     path: PathBuf,
     name: String,
@@ -20,6 +23,15 @@ struct Entry {
     kind: String,
     modified: Option<SystemTime>,
     icon: Icon,
+    /// For a piece of a split file: the name of the whole.
+    piece_of: Option<PathBuf>,
+}
+
+impl Entry {
+    /// What this is once any pieces are joined.
+    fn whole(&self) -> &Path {
+        self.piece_of.as_deref().unwrap_or(&self.path)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -50,6 +62,7 @@ struct PasswordDialog {
 
 enum Dialog {
     Password(PasswordDialog),
+    Pack(PackDialog),
     Message { title: &'static str, text: String, warn: bool },
 }
 
@@ -78,6 +91,8 @@ enum Action {
     Decrypt,
     Compress,
     Extract,
+    Split,
+    Join,
     ToggleHidden,
     About,
     Exit,
@@ -259,20 +274,20 @@ impl App {
     }
 
     fn can(&self, action: Action) -> bool {
-        let all = |test: fn(&Path) -> bool| {
-            !self.selected.is_empty() && self.selected.iter().all(|p| test(p) && !p.is_dir())
-        };
+        let mut chosen = self.entries.iter().filter(|e| self.selected.contains(&e.path)).peekable();
+        let any = chosen.peek().is_some();
+        let mut all = |test: fn(&Entry) -> bool| any && chosen.all(|e| !e.is_dir && test(e));
         match action {
             Action::Back => !self.back.is_empty(),
             Action::Forward => !self.forward.is_empty(),
             Action::Up => self.dir.parent().is_some(),
             Action::Open => self.selected.len() == 1,
-            Action::Encrypt => {
-                !self.selected.is_empty() && !self.selected.iter().any(|p| ops::is_encrypted(p))
-            }
-            Action::Decrypt => all(ops::is_encrypted),
-            Action::Compress => !self.selected.is_empty(),
-            Action::Extract => all(ops::is_archive),
+            Action::Encrypt => any && !chosen.any(|e| ops::is_encrypted(&e.path)),
+            Action::Decrypt => all(|e| ops::is_encrypted(e.whole())),
+            Action::Compress => any,
+            Action::Extract => all(|e| ops::is_archive(e.whole())),
+            Action::Split => self.selected.len() == 1 && all(|e| e.piece_of.is_none() && e.size > 0),
+            Action::Join => all(|e| e.piece_of.is_some()),
             _ => true,
         }
     }
@@ -287,19 +302,20 @@ impl App {
             Action::Up => self.go_up(),
             Action::Refresh => self.refresh(),
             Action::SelectAll => self.selected = self.entries.iter().map(|e| e.path.clone()).collect(),
-            Action::Open => self.open(),
+            Action::Open => self.open(ctx),
             Action::Encrypt => self.ask_password(Mode::Encrypt),
             Action::Decrypt => self.ask_password(Mode::Decrypt),
-            Action::Compress => {
-                let paths = self.selection();
-                self.start(ctx, "Compress", false, move |progress| {
-                    let source = paths[0].clone();
-                    vec![Outcome { source, result: ops::compress(&paths, progress) }]
-                });
+            Action::Compress | Action::Split => {
+                let split = matches!(action, Action::Split);
+                self.dialog = Some(Dialog::Pack(PackDialog::new(ctx, self.selection(), split)));
             }
             Action::Extract => {
-                let paths = self.selection();
+                let paths = ops::one_per_set(self.selection());
                 self.start(ctx, "Extract", false, move |progress| each(paths, progress, ops::extract));
+            }
+            Action::Join => {
+                let paths = ops::one_per_set(self.selection());
+                self.start(ctx, "Join", false, move |progress| each(paths, progress, ops::join));
             }
             Action::ToggleHidden => {
                 self.show_hidden = !self.show_hidden;
@@ -319,12 +335,15 @@ impl App {
         }
     }
 
-    fn open(&mut self) {
+    fn open(&mut self, ctx: &Context) {
         let Some(path) = self.selection().pop() else { return };
         if path.is_dir() {
             self.go(path);
-        } else if ops::is_encrypted(&path) {
+        } else if self.can(Action::Decrypt) {
             self.ask_password(Mode::Decrypt);
+        } else if self.can(Action::Join) {
+            let next = if self.can(Action::Extract) { Action::Extract } else { Action::Join };
+            self.run(next, ctx);
         } else if let Err(e) = open::that_detached(&path) {
             self.message("Cannot open file", e.to_string(), true);
         }
@@ -339,7 +358,7 @@ impl App {
     fn ask_password(&mut self, mode: Mode) {
         self.dialog = Some(Dialog::Password(PasswordDialog {
             mode,
-            paths: self.selection(),
+            paths: ops::one_per_set(self.selection()),
             // Room to type without the text being moved, which would leave copies behind.
             password: Zeroizing::new(String::with_capacity(256)),
             again: Zeroizing::new(String::with_capacity(256)),
@@ -542,8 +561,11 @@ impl App {
                 item(ui, "Encrypt...", "Ctrl+E", Action::Encrypt);
                 item(ui, "Decrypt...", "Ctrl+D", Action::Decrypt);
                 ui.separator();
-                item(ui, "Compress to zip", "", Action::Compress);
+                item(ui, "Compress...", "", Action::Compress);
                 item(ui, "Extract", "", Action::Extract);
+                ui.separator();
+                item(ui, "Split...", "", Action::Split);
+                item(ui, "Join pieces", "", Action::Join);
                 ui.separator();
                 item(ui, "Exit", "", Action::Exit);
             });
@@ -575,10 +597,12 @@ impl App {
                 (Icon::Refresh, "Refresh", "Read this folder again", Action::Refresh),
                 (Icon::Encrypt, "Encrypt", "Lock the selected items with a password", Action::Encrypt),
                 (Icon::Decrypt, "Decrypt", "Unlock the selected .age files", Action::Decrypt),
-                (Icon::Compress, "Compress", "Put the selected items in a zip file", Action::Compress),
+                (Icon::Compress, "Compress", "Pack the selected items, in pieces if you like", Action::Compress),
                 (Icon::Extract, "Extract", "Unpack the selected zip or tar files", Action::Extract),
+                (Icon::Split, "Split", "Cut a file into smaller pieces", Action::Split),
+                (Icon::Join, "Join", "Put the pieces of a file back together", Action::Join),
             ] {
-                if matches!(what, Action::Encrypt | Action::Compress) {
+                if matches!(what, Action::Encrypt | Action::Compress | Action::Split) {
                     theme::tool_separator(ui);
                 }
                 if theme::tool(ui, &self.icons, icon, label, tip, self.can(what)) {
@@ -807,10 +831,12 @@ impl App {
                                 ("Open", Action::Open),
                                 ("Encrypt...", Action::Encrypt),
                                 ("Decrypt...", Action::Decrypt),
-                                ("Compress to zip", Action::Compress),
+                                ("Compress...", Action::Compress),
                                 ("Extract", Action::Extract),
+                                ("Split...", Action::Split),
+                                ("Join pieces", Action::Join),
                             ] {
-                                if matches!(what, Action::Encrypt | Action::Compress) {
+                                if matches!(what, Action::Encrypt | Action::Compress | Action::Split) {
                                     ui.separator();
                                 }
                                 if ui.add_enabled(self.can(what), Button::new(label)).clicked() {
@@ -883,8 +909,7 @@ impl App {
             Some(Dialog::Password(mut d)) => {
                 // Enter means OK wherever the focus is (except on Cancel). Taken before the
                 // widgets see it, or it would flip whichever checkbox has the focus.
-                let mut ok = !d.cancel_focused
-                    && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+                let mut ok = !d.cancel_focused && take_enter(ctx);
                 let mut cancel = false;
                 let title = if d.mode == Mode::Encrypt { "Encrypt" } else { "Decrypt" };
                 cancel |= theme::dialog(ctx, title, 400.0, |ui| password_form(ui, &mut d, &mut ok, &mut cancel));
@@ -897,17 +922,35 @@ impl App {
                 }
                 let go = ok && d.error.is_empty();
                 if go || cancel {
-                    // The text boxes keep an undo history, which would hold the password.
-                    for id in password_ids() {
-                        if let Some(mut state) = TextEdit::load_state(ctx, id) {
-                            state.clear_undoer();
-                        }
-                    }
+                    forget_typing(ctx);
                 }
                 if go {
                     self.start_password_job(ctx, d);
                 } else if !cancel {
                     self.dialog = Some(Dialog::Password(d));
+                }
+            }
+            Some(Dialog::Pack(mut d)) => {
+                let mut ok = !d.cancel_focused && !Popup::is_any_open(ctx) && take_enter(ctx);
+                let mut cancel = false;
+                cancel |= theme::dialog(ctx, d.title(), 430.0, |ui| d.form(ui, &mut ok, &mut cancel));
+                let checked = d.check();
+                if cancel || (ok && checked.is_ok()) {
+                    forget_typing(ctx);
+                }
+                match (cancel, ok, checked) {
+                    (true, ..) => {}
+                    (_, true, Ok(())) => {
+                        let title = d.title();
+                        let (work, reminder) = d.into_work();
+                        self.start(ctx, title, reminder, work);
+                    }
+                    (_, clicked, checked) => {
+                        if clicked {
+                            d.set_error(checked.err().unwrap_or_default());
+                        }
+                        self.dialog = Some(Dialog::Pack(d));
+                    }
                 }
             }
         }
@@ -918,6 +961,28 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }
+}
+
+fn take_enter(ctx: &Context) -> bool {
+    ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+}
+
+/// The text boxes keep an undo history, which would hold the password.
+fn forget_typing(ctx: &Context) {
+    for id in password_ids() {
+        if let Some(mut state) = TextEdit::load_state(ctx, id) {
+            state.clear_undoer();
+        }
+    }
+}
+
+fn ok_cancel(ui: &mut Ui, ok: &mut bool, cancel: &mut bool, cancel_focused: &mut bool) {
+    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+        let button = theme::button(ui, "Cancel", true);
+        *cancel_focused = button.has_focus();
+        *cancel = button.clicked();
+        *ok |= theme::button(ui, "OK", true).clicked();
+    });
 }
 
 fn password_form(ui: &mut Ui, d: &mut PasswordDialog, ok: &mut bool, cancel: &mut bool) {
@@ -945,19 +1010,9 @@ fn password_form(ui: &mut Ui, d: &mut PasswordDialog, ok: &mut bool, cancel: &mu
         }
     });
     ui.add_space(4.0);
-    let mut check = |value: &mut bool, label: &str| {
-        // Checkbox text would turn white on hover, as in menus; keep it black here.
-        ui.visuals_mut().override_text_color = Some(Color32::BLACK);
-        let v = ui.visuals_mut();
-        for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
-            w.bg_fill = Color32::WHITE;
-            w.fg_stroke.color = Color32::BLACK;
-        }
-        ui.checkbox(value, label);
-    };
-    check(&mut d.show, "Show password");
+    theme::checkbox(ui, &mut d.show, "Show password");
     if encrypting {
-        check(&mut d.delete, "Delete the original after checking the encrypted copy");
+        theme::checkbox(ui, &mut d.delete, "Delete the original after checking the encrypted copy");
         ui.add_space(6.0);
         ui.add(
             Label::new(
@@ -967,19 +1022,14 @@ fn password_form(ui: &mut Ui, d: &mut PasswordDialog, ok: &mut bool, cancel: &mu
             .wrap(),
         );
     } else {
-        check(&mut d.delete, "Delete the encrypted copy afterwards");
+        theme::checkbox(ui, &mut d.delete, "Delete the encrypted copy afterwards");
     }
     if !d.error.is_empty() {
         ui.add_space(4.0);
-        ui.colored_label(Color32::from_rgb(170, 0, 0), d.error);
+        ui.colored_label(theme::ERROR, d.error);
     }
     ui.add_space(10.0);
-    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-        let button = theme::button(ui, "Cancel", true);
-        d.cancel_focused = button.has_focus();
-        *cancel = button.clicked();
-        *ok |= theme::button(ui, "OK", true).clicked();
-    });
+    ok_cancel(ui, ok, cancel, &mut d.cancel_focused);
 }
 
 fn column_header(ui: &mut Ui, label: &str, sorted: Option<bool>) -> bool {
@@ -1032,8 +1082,12 @@ fn entry(path: PathBuf) -> Entry {
     // Follows links; a broken link still gets listed.
     let meta = std::fs::metadata(&path).ok();
     let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+    let piece_of = if is_dir { None } else { ops::payload_name(&path).map(|n| path.with_file_name(n)) };
     let (icon, kind) = if is_dir {
         (Icon::Folder, "File Folder".into())
+    } else if let Some(whole) = &piece_of {
+        let locked = ops::is_encrypted(whole);
+        (if locked { Icon::LockedPiece } else { Icon::Piece }, if locked { "Encrypted Piece" } else { "Piece" }.into())
     } else if name.to_lowercase().ends_with(ops::FOLDER_SUFFIX) {
         (Icon::LockedFolder, "Encrypted Folder".into())
     } else if ops::is_encrypted(&path) {
@@ -1055,6 +1109,7 @@ fn entry(path: PathBuf) -> Entry {
         is_dir,
         kind,
         icon,
+        piece_of,
     }
 }
 

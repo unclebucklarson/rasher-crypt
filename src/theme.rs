@@ -7,6 +7,7 @@ pub const LIGHT: Color32 = Color32::WHITE;
 pub const SHADOW: Color32 = Color32::from_rgb(128, 128, 128);
 pub const DARK: Color32 = Color32::from_rgb(64, 64, 64);
 pub const NAVY: Color32 = Color32::from_rgb(10, 36, 106);
+pub const ERROR: Color32 = Color32::from_rgb(170, 0, 0);
 const TITLE_END: Color32 = Color32::from_rgb(166, 202, 240);
 
 pub fn apply(ctx: &Context) {
@@ -170,6 +171,26 @@ fn label_at(p: &Painter, pos: Pos2, text: &str, enabled: bool) {
     }
 }
 
+/// Hovered text is white, for menus. Check boxes and the like must stay black.
+pub fn black_text<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scope(|ui| {
+        let v = ui.visuals_mut();
+        v.override_text_color = Some(Color32::BLACK);
+        for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+            w.bg_fill = Color32::WHITE;
+            w.fg_stroke.color = Color32::BLACK;
+        }
+        // Also fills the dot of a chosen radio button.
+        v.selection.bg_fill = Color32::BLACK;
+        add(ui)
+    })
+    .inner
+}
+
+pub fn checkbox(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
+    black_text(ui, |ui| ui.checkbox(value, label))
+}
+
 /// Toolbar button: flat until the mouse is over it.
 pub fn tool(ui: &mut Ui, icons: &Icons, icon: Icon, label: &str, tip: &str, enabled: bool) -> bool {
     let text_width = ui
@@ -235,7 +256,8 @@ pub fn dialog(ctx: &Context, title: &str, width: f32, add: impl FnOnce(&mut Ui))
                 ui.painter().text(text + vec2(dx, 0.0), Align2::LEFT_CENTER, title, FontId::proportional(13.0), LIGHT);
             }
             let x = Rect::from_center_size(bar.right_center() - vec2(12.0, 0.0), vec2(18.0, 16.0));
-            let close = ui.interact(x, ui.scope_id().with("close"), Sense::click());
+            // Not reachable with Tab: a stray Tab and Space must not throw away what was typed.
+            let close = ui.interact(x, ui.scope_id().with("close"), Sense::CLICK);
             close.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, true, "Close window"));
             ui.painter().rect_filled(x, 0.0, FACE);
             raised(ui.painter(), x);
@@ -269,7 +291,7 @@ pub fn progress_bar(ui: &mut Ui, fraction: f32) {
 #[repr(usize)]
 pub enum Icon {
     Folder, File, LockedFile, LockedFolder, Zip, Drive, Home,
-    Back, Forward, Up, Refresh, Encrypt, Decrypt, Compress, Extract, Warning,
+    Back, Forward, Up, Refresh, Encrypt, Decrypt, Compress, Extract, Warning, Split, Join, Piece, LockedPiece,
 }
 
 pub struct Icons(Vec<TextureHandle>);
@@ -324,7 +346,7 @@ fn pixels(art: &str) -> ColorImage {
 }
 
 /// One per `Icon`, in the same order.
-const ICONS: [&str; 16] = [
+const ICONS: [&str; 20] = [
 // Folder
 "
 ................
@@ -612,6 +634,78 @@ const ICONS: [&str; 16] = [
 .yYYYYYKKYYYYYy.
 .yYYYYYYYYYYYYy.
 .yyyyyyyyyyyyyy.
+................",
+// Split
+"
+................
+..GGGGGGGGGGG...
+..GWWWWWWWWWK...
+..GWggggggGWK...
+..GWWWWWWWWWK...
+..KKKKKKKKKKK...
+................
+.RR.RR.RR.RR.RR.
+................
+..GGGGGGGGGGG...
+..GWggggggGWK...
+..GWWWWWWWWWK...
+..GWggggggGWK...
+..GWWWWWWWWWK...
+..KKKKKKKKKKK...
+................",
+// Join
+"
+..GGGGGGGGGGG...
+..GWWWWWWWWWK...
+..GWggggggGWK...
+..KKKKKKKKKKK...
+......EEE.......
+....EEEEEEE.....
+.....EEEEE......
+......EEE.......
+.......E........
+......EEE.......
+.....EEEEE......
+....EEEEEEE.....
+......EEE.......
+..GGGGGGGGGGG...
+..GWggggggGWK...
+..KKKKKKKKKKK...",
+// Piece
+"
+..GGGGGGGGG.....
+..GWWWWWWWGG....
+..GWWWWWWWGWG...
+..GWWWWWWWGGGK..
+..GWWWWWWWWWWK..
+..GWggggggggWK..
+..GWWWWWWWWWWK..
+..GWggggggggWK..
+..GWWWWWWWWWWK..
+..GWggggggWWWK..
+..GKWWGKWWGKWK..
+..K.KGK.KGK.KK..
+................
+................
+................
+................",
+// LockedPiece
+"
+..GGGGGGGGG.....
+..GWWWWWWWGG....
+..GWWWWWWWGWG...
+..GWWWWWWWGGGK..
+..GWWWWWWWWWWK..
+..GWggggggggWK..
+..GWWWWWWKKKKK..
+..GWggggKgggWK..
+..GWWWWWKWWWWK..
+..GWgggKKKKKKKK.
+..GKWWGKYYYYYYK.
+..K.KGKKYYKKYYK.
+.......KYYKKYYK.
+.......KYYYYYYK.
+.......KKKKKKKK.
 ................",
 ];
 

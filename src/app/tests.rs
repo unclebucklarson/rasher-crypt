@@ -51,6 +51,7 @@ fn listed(h: &Harness<'static, Lazy>) -> Vec<String> {
 fn dialog_text(h: &Harness<'static, Lazy>) -> String {
     match &app(h).dialog {
         Some(Dialog::Message { text, .. }) => text.clone(),
+        Some(Dialog::Pack(_)) => "pack dialog".into(),
         Some(Dialog::Password(d)) => format!("password dialog: {}", d.error),
         None => String::new(),
     }
@@ -148,6 +149,7 @@ fn compress_and_extract_by_clicking() {
     let mut h = harness(t.path());
     click(&mut h, "Pics");
     click(&mut h, "Compress");
+    click(&mut h, "OK");
     finish(&mut h);
     assert_eq!(listed(&h), ["Pics", "Pics.zip"]);
     click(&mut h, "Extract");
@@ -216,4 +218,98 @@ fn sizes_are_grouped() {
     assert_eq!(format_size(0), "0 KB");
     assert_eq!(format_size(1), "1 KB");
     assert_eq!(format_size(1_234_567_890), "1,205,633 KB");
+}
+
+#[test]
+fn split_then_open_by_double_click() {
+    let t = tempfile::tempdir().unwrap();
+    let data: Vec<u8> = (0..450_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(t.path().join("film.mp4"), &data).unwrap();
+    let mut h = harness(t.path());
+    click(&mut h, "film.mp4");
+    assert!(!app(&h).can(Action::Join));
+    click(&mut h, "Split");
+    if let Some(Dialog::Pack(d)) = &mut h.state_mut().0.as_mut().unwrap().dialog {
+        d.choose_other("0.2");
+    }
+    h.run_steps(3);
+    h.get_by_label("This makes 3 piece(s).");
+    click(&mut h, "OK");
+    finish(&mut h);
+    assert_eq!(listed(&h), ["film.mp4 pieces", "film.mp4"]);
+    fs::remove_file(t.path().join("film.mp4")).unwrap();
+
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(listed(&h).len(), 4);
+    // Selecting every piece must join once, not three times.
+    for n in ["film.mp4.001", "film.mp4.002", "film.mp4.003"] {
+        h.get_by_label(n).click_modifiers(Modifiers::COMMAND);
+        h.run_steps(3);
+    }
+    click(&mut h, "Join");
+    finish(&mut h);
+    assert_eq!(listed(&h).len(), 5);
+    assert_eq!(fs::read(t.path().join("film.mp4 pieces/film.mp4")).unwrap(), data);
+}
+
+#[test]
+fn compress_with_password_and_open_again() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("a.txt"), "x").unwrap();
+    fs::write(t.path().join("b.txt"), "y").unwrap();
+    let mut h = harness(t.path());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run_steps(2);
+    click(&mut h, "Compress");
+    click(&mut h, "Rasher Crypt format: needs Rasher Crypt to open");
+    click(&mut h, "Protect with a password");
+    click(&mut h, "OK");
+    h.get_by_label("Please type a password.");
+    type_into(&mut h, "Password:", "p");
+    type_into(&mut h, "Type it again:", "p");
+    click(&mut h, "Delete the original after checking the new copy");
+    click(&mut h, "OK");
+    finish(&mut h);
+    assert_eq!(dialog_text(&h), "");
+    assert_eq!(listed(&h), ["Archive.rasher"]);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    type_into(&mut h, "Password:", "p");
+    click(&mut h, "OK");
+    finish(&mut h);
+    assert_eq!(listed(&h), ["Archive", "Archive.rasher"]);
+    assert_eq!(fs::read(t.path().join("Archive/b.txt")).unwrap(), b"y");
+}
+
+#[test]
+fn tab_and_space_cannot_close_a_dialog() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("a.txt"), "x").unwrap();
+    let mut h = harness(t.path());
+    click(&mut h, "a.txt");
+    click(&mut h, "Compress");
+    click(&mut h, "Protect with a password");
+    // The cursor is already in the password box.
+    h.event(Event::Text("p".into()));
+    h.run_steps(2);
+    match &app(&h).dialog {
+        Some(Dialog::Pack(d)) => assert_eq!(d.typed(), "p"),
+        _ => panic!("dialog closed"),
+    }
+    for _ in 0..20 {
+        h.key_press(Key::Tab);
+        h.run_steps(2);
+        let on_button = ["OK", "Cancel"].iter().any(|b| h.get_by_label(b).is_focused());
+        if !on_button {
+            h.key_press(Key::Space);
+            h.run_steps(2);
+        }
+        assert!(app(&h).dialog.is_some());
+        h.key_press(Key::Escape); // closes a list that Space may have opened
+        h.run_steps(2);
+        if app(&h).dialog.is_none() {
+            click(&mut h, "Compress");
+        }
+    }
 }

@@ -3343,6 +3343,7 @@ dependencies = [
  "egui_kittest",
  "flate2",
  "open",
+ "sha2",
  "tar",
  "tempfile",
  "winit",

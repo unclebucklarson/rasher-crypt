@@ -12,13 +12,8 @@ Ideas for later versions, roughly in order. Nothing here is promised.
 
 ## Next
 
-- [ ] **Split into pieces of a chosen size**, for example to email a large item.
-  - Should work for compressed *and* encrypted output.
-  - Offer common sizes. Email attachments grow by about a third in transit, so a
-    25 MB mail limit means pieces of about 18 MB.
-  - Joining must notice missing, damaged or out-of-order pieces.
-  - Prefer plain numbered pieces (`.001`, `.002`), so they can also be joined
-    without this program.
+- [x] **Split into pieces of a chosen size**, with Split and Join commands, and a
+      Compress window with a name, piece size and password.
 - [ ] Rename, delete and new folder.
 - [ ] Option to hide the names of encrypted files and folders.
 

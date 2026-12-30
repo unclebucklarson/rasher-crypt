@@ -48,10 +48,38 @@ depend on this program to get your files back. With the official `age` tool:
     age -d -o Diary.txt Diary.txt.age
     age -d Taxes.folder.tgz.age | tar xz
 
+### Compressing, with or without pieces
+
+*Compress* can make one file, or pieces of a size you choose, such as small enough
+to email. A set of pieces goes in its own folder. Tick *Protect with a password*
+to encrypt as well.
+
+| Choice                | Opens with                                   | Good to know |
+|-----------------------|----------------------------------------------|--------------|
+| Separate zips         | anything that opens zip files                | Each opens on its own. Not available with a password. |
+| Numbered pieces       | Rasher Crypt, 7-Zip, or by joining them yourself | Every piece is needed. Comes with a checklist file. |
+| Rasher Crypt format   | Rasher Crypt only                            | Every piece is needed. Pieces may be renamed. |
+
+*Split* cuts up a file you already have. *Join* puts pieces back together, and says
+which piece is missing or damaged. *Extract* and *Decrypt* also work directly on
+any one piece, as long as the others are in the same folder.
+
+The Rasher Crypt format is a convenience, **not protection**: anyone can download
+this program. Only a password protects the contents. Each piece also stores the
+original file name, even if you rename the piece.
+
+By hand on Linux and Mac:
+
+    cat Photos.zip.[0-9]* > Photos.zip
+    sha256sum -c --ignore-missing Photos.zip.checklist.txt   # Linux: check the pieces
+
+Some mail systems block attachments they cannot scan, including encrypted ones.
+Never send the password together with the files.
+
 ## Safety rules
 
 - Existing files are never overwritten. A name like `Diary (2).txt` is used instead.
-- "Delete the original" first decrypts the new file and compares it with the
+- "Delete the original" first reads the new copy back and compares it with the
   original byte for byte. If anything differs, nothing is deleted.
 - A wrong password, damaged file or cancelled job leaves no partial output.
 

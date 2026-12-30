@@ -18,6 +18,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
+mod pack;
+mod pieces;
+
+pub use pack::{PackOptions, Style, join, measure, pack, split_file};
+use pieces::Source;
+pub use pieces::{Cut, MIN_PIECE, check_name, one_per_set, payload_name};
+
 pub const FILE_SUFFIX: &str = ".age";
 pub const FOLDER_SUFFIX: &str = ".folder.tgz.age";
 
@@ -331,21 +338,14 @@ pub fn encrypt(
     progress.start(format!("Encrypting {shown}"), 0);
 
     let items = scan(src, progress)?;
-    if cfg!(windows) && items.iter().any(|i| matches!(i.kind, Kind::Link(_))) {
-        bail!("This folder contains links, which Windows may be unable to restore. Remove them first.");
-    }
+    refuse_links_on_windows(&items)?;
     progress.start(format!("Encrypting {shown}"), total_size(&items));
 
-    let mut recipient = age::scrypt::Recipient::new(password.clone());
-    recipient.set_work_factor(WORK_FACTOR);
-    let encryptor =
-        age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))?;
-
     let tmp = temp_file(dir)?;
-    let mut out = encryptor.wrap_output(BufWriter::with_capacity(1 << 20, tmp))?;
+    let mut out = encryptor(password, BufWriter::with_capacity(1 << 20, tmp))?;
     if meta.is_dir() {
         let gz = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
-        out = write_tar(gz, &items, progress)?.finish()?;
+        out = write_tar(gz, None, &items, progress)?.finish()?;
     } else {
         io::copy(&mut ExactFile::open(src, meta.len(), progress)?, &mut out)?;
     }
@@ -355,7 +355,7 @@ pub fn encrypt(
     if delete_original {
         tmp.as_file().sync_all()?;
         progress.start(format!("Checking {shown}"), tmp.as_file().metadata()?.len());
-        verify(tmp.path(), password, &items, progress)
+        verify(File::open(tmp.path())?, password, None, &items, progress)
             .context("The encrypted copy did not pass its check, so nothing was deleted")?;
     }
     let suffix = if meta.is_dir() { FOLDER_SUFFIX } else { FILE_SUFFIX };
@@ -364,8 +364,37 @@ pub fn encrypt(
     Ok(Done { path, warning })
 }
 
-fn write_tar<W: Write>(out: W, items: &[Item], progress: &Progress) -> Result<W> {
+fn refuse_links_on_windows(items: &[Item]) -> Result<()> {
+    if cfg!(windows) && items.iter().any(|i| matches!(i.kind, Kind::Link(_))) {
+        bail!("This contains links, which Windows may be unable to restore. Remove them first.");
+    }
+    Ok(())
+}
+
+fn encryptor<W: Write>(password: &SecretString, out: W) -> Result<age::stream::StreamWriter<W>> {
+    let mut recipient = age::scrypt::Recipient::new(password.clone());
+    recipient.set_work_factor(WORK_FACTOR);
+    let encryptor =
+        age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))?;
+    Ok(encryptor.wrap_output(out)?)
+}
+
+/// `wrap` adds an extra top folder that does not exist on disk.
+fn write_tar<W: Write>(
+    out: W,
+    wrap: Option<&OsStr>,
+    items: &[Item],
+    progress: &Progress,
+) -> Result<W> {
     let mut tar = tar::Builder::new(out);
+    if let Some(name) = wrap {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(0o755);
+        header.set_mtime(chrono::Utc::now().timestamp() as u64);
+        header.set_size(0);
+        tar.append_data(&mut header, name, io::empty())?;
+    }
     for item in items {
         progress.check()?;
         let mut header = tar::Header::new_gnu();
@@ -396,18 +425,19 @@ fn write_tar<W: Write>(out: W, items: &[Item], progress: &Progress) -> Result<W>
 
 /// Decrypt `encrypted` in memory and compare it with the originals on disk.
 fn verify(
-    encrypted: &Path,
+    encrypted: impl Read,
     password: &SecretString,
+    wrap: Option<&OsStr>,
     items: &[Item],
     progress: &Progress,
 ) -> Result<()> {
     let mut plain = open_encrypted(encrypted, password, progress)?;
-    if let [Item { abs, kind: Kind::File(_), .. }] = items {
+    if let ([Item { abs, kind: Kind::File(_), .. }], None) = (items, wrap) {
         return same_content(&mut plain, abs);
     }
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(plain));
     let mut expected = items.iter();
-    for entry in tar.entries()? {
+    for entry in tar.entries()?.skip(usize::from(wrap.is_some())) {
         let mut entry = entry?;
         let item = expected.next().ok_or_else(|| anyhow!("unexpected extra entry"))?;
         if entry.path()?.as_ref() != item.rel {
@@ -477,11 +507,11 @@ fn delete_items(items: &[Item]) -> Option<String> {
 
 // ---------------------------------------------------------------- decrypt
 
-fn open_encrypted<'a>(
-    path: &Path,
+fn open_encrypted<R: Read>(
+    input: R,
     password: &SecretString,
-    progress: &'a Progress,
-) -> Result<impl Read + use<'a>> {
+    progress: &Progress,
+) -> Result<impl Read> {
     use age::DecryptError as E;
     let explain = |e: E| match e {
         E::DecryptionFailed | E::KeyDecryptionFailed | E::NoMatchingKeys => anyhow!("Wrong password"),
@@ -491,7 +521,7 @@ fn open_encrypted<'a>(
         E::Io(e) => e.into(),
         other => anyhow!("{other}"),
     };
-    let input = Tracked { inner: File::open(path)?, progress };
+    let input = Tracked { inner: input, progress };
     let decryptor =
         age::Decryptor::new_buffered(BufReader::with_capacity(1 << 20, input)).map_err(explain)?;
     if !decryptor.is_scrypt() {
@@ -518,10 +548,13 @@ pub fn decrypt(
     delete_encrypted: bool,
     progress: &Progress,
 ) -> Result<Done> {
-    let (dir, name) = split(src)?;
+    let (dir, _) = split(src)?;
     let meta = fs::metadata(src)?;
-    progress.start(format!("Decrypting {}", name.to_string_lossy()), meta.len());
-    let mut plain = open_encrypted(src, password, progress)?;
+    let source = Source::open(src)?;
+    source.check(progress)?;
+    let name = source.name.as_os_str();
+    progress.start(format!("Decrypting {}", name.to_string_lossy()), source.len());
+    let mut plain = open_encrypted(source.reader(), password, progress)?;
 
     let path = if strip_suffix(name, FOLDER_SUFFIX).is_some() {
         let tmp = temp_dir(dir)?;
@@ -545,7 +578,7 @@ pub fn decrypt(
         publish(tmp, dir, &name)?
     };
     let warning = delete_encrypted
-        .then(|| fs::remove_file(src).err())
+        .then(|| source.files.iter().filter_map(|f| fs::remove_file(f).err()).next())
         .flatten()
         .map(|e| format!("Decrypted, but the encrypted copy could not be deleted: {e}"));
     Ok(Done { path, warning })
@@ -580,62 +613,6 @@ fn root_cause(e: io::Error) -> anyhow::Error {
 
 // ---------------------------------------------------------------- compress
 
-pub fn compress(sources: &[PathBuf], progress: &Progress) -> Result<Done> {
-    let first = sources.first().ok_or_else(|| anyhow!("Nothing selected"))?;
-    let (dir, name) = split(first)?;
-    let base = match sources {
-        [one] if one.is_dir() => name,
-        [one] => one.file_stem().unwrap_or(name),
-        _ => OsStr::new("Archive"),
-    };
-    let zip_name = with_suffix(base, ".zip");
-    let label = format!("Compressing to {}", zip_name.to_string_lossy());
-    progress.start(label.clone(), 0);
-    let mut items = Vec::new();
-    for src in sources {
-        items.extend(scan(src, progress)?);
-    }
-    progress.start(label, total_size(&items));
-
-    let mut zip = zip::ZipWriter::new(BufWriter::with_capacity(1 << 20, temp_file(dir)?));
-    let mut skipped = 0;
-    for item in &items {
-        progress.check()?;
-        let entry = zip_entry_name(&item.rel)?;
-        let mut options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        if let Some(time) = item.meta.modified().ok().and_then(|t| {
-            let local = chrono::DateTime::<chrono::Local>::from(t).naive_local();
-            zip::DateTime::try_from(local).ok()
-        }) {
-            options = options.last_modified_time(time);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            options = options.unix_permissions(item.meta.permissions().mode() & 0o777);
-        }
-        match item.kind {
-            Kind::Link(_) => skipped += 1,
-            Kind::Dir => zip.add_directory(entry, options)?,
-            Kind::File(len) => {
-                zip.start_file(entry, options.large_file(len >= 0xF000_0000))?;
-                io::copy(&mut ExactFile::open(&item.abs, len, progress)?, &mut zip)?;
-            }
-        }
-    }
-    let tmp = zip.finish()?.into_inner().map_err(|e| e.into_error())?;
-    // Temporary files start out private; use the source's permissions instead.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = items[0].meta.permissions().mode() & 0o666;
-        tmp.as_file().set_permissions(fs::Permissions::from_mode(mode | 0o600))?;
-    }
-    let path = publish(tmp, dir, &zip_name)?;
-    Ok(Done { path, warning: skipped_links(skipped) })
-}
-
 fn skipped_links(n: usize) -> Option<String> {
     (n > 0).then(|| format!("{n} link(s) were left out"))
 }
@@ -648,16 +625,19 @@ fn zip_entry_name(rel: &Path) -> Result<String> {
 }
 
 pub fn extract(src: &Path, progress: &Progress) -> Result<Done> {
-    let (dir, name) = split(src)?;
-    let suffix = archive_suffix(&lower_name(src)).ok_or_else(|| anyhow!("Not a known archive type"))?;
+    let (dir, _) = split(src)?;
+    let source = Source::open(src)?;
+    let name = source.name.as_os_str();
+    let suffix = archive_suffix(&lower_name(Path::new(name)))
+        .ok_or_else(|| anyhow!("Not a known archive type"))?;
     let base = strip_suffix(name, suffix).unwrap();
-    let size = fs::metadata(src)?.len();
-    progress.start(format!("Extracting {}", name.to_string_lossy()), size);
+    source.check(progress)?;
+    progress.start(format!("Extracting {}", name.to_string_lossy()), source.len());
 
     let tmp = temp_dir(dir)?;
     let out = tmp.path().join("out");
     fs::create_dir(&out)?;
-    let input = Tracked { inner: BufReader::with_capacity(1 << 20, File::open(src)?), progress };
+    let input = Tracked { inner: BufReader::with_capacity(1 << 20, source.reader()), progress };
     let mut skipped = 0;
     match suffix {
         ".zip" => skipped = unzip(input, &out, progress)?,

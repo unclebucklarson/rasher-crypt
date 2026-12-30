@@ -9,6 +9,16 @@ fn go() -> Progress {
     Progress::default()
 }
 
+fn options(name: &str, piece: Option<u64>, style: Style, password: Option<&str>, delete: bool) -> PackOptions {
+    PackOptions { name: name.into(), piece, style, password: password.map(pw), delete }
+}
+
+/// Plain zip, named after the first item.
+fn compress(sources: &[PathBuf], p: &Progress) -> Result<Done> {
+    let name = sources[0].file_stem().unwrap().to_str().unwrap();
+    pack(sources, &options(name, None, Style::Numbered, None, false), p)
+}
+
 fn bytes(len: usize) -> Vec<u8> {
     let mut x = 1u32;
     (0..len)
@@ -153,7 +163,7 @@ fn verify_rejects_anything_that_differs() {
     let src = t.path().join("d");
     make_tree(&src);
     let e = encrypt(&src, &pw("p"), false, &go()).unwrap().path;
-    let check = || verify(&e, &pw("p"), &scan(&src, &go()).unwrap(), &go());
+    let check = || verify(File::open(&e).unwrap(), &pw("p"), None, &scan(&src, &go()).unwrap(), &go());
     check().unwrap();
     fs::write(src.join("a.txt"), "hellO").unwrap();
     assert!(check().is_err());
@@ -223,7 +233,7 @@ fn tgz_extracts() {
     let src = t.path().join("d");
     make_tree(&src);
     let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    let gz = write_tar(gz, &scan(&src, &go()).unwrap(), &go()).unwrap();
+    let gz = write_tar(gz, None, &scan(&src, &go()).unwrap(), &go()).unwrap();
     let archive = t.path().join("d.tgz");
     fs::write(&archive, gz.finish().unwrap()).unwrap();
     let out = extract(&archive, &go()).unwrap().path;
@@ -311,4 +321,200 @@ fn read_only_folder_can_be_restored() {
     for d in [src, out] {
         fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
     }
+}
+
+// ---------------------------------------------------------------- pieces
+
+fn sizes(dir: &Path, limit: u64) {
+    for e in fs::read_dir(dir).unwrap().flatten() {
+        assert!(e.metadata().unwrap().len() <= limit, "{:?} is too large", e.path());
+    }
+}
+
+/// Every style, with and without password, one file or many: pack, delete, restore, compare.
+#[test]
+fn pack_round_trips_in_every_combination() {
+    for style in [Style::Separate, Style::Numbered, Style::Rasher] {
+        for password in [None, Some("p")] {
+            for piece in [None, Some(40_000), Some(5_000_000)] {
+                for many in [false, true] {
+                    let what = format!("{style:?} {password:?} {piece:?} many={many}");
+                    let t = tempfile::tempdir().unwrap();
+                    let src = t.path().join("Pics");
+                    make_tree(&src);
+                    let mut sources = vec![src.clone()];
+                    if many {
+                        let f = t.path().join("note.txt");
+                        fs::write(&f, bytes(90_000)).unwrap();
+                        sources.push(f);
+                    }
+                    let before = snapshot(t.path());
+                    let done = pack(&sources, &options("Stuff", piece, style, password, true), &go())
+                        .expect(&what);
+                    assert_eq!(names(t.path()).len(), 1, "{what}: originals gone, one result");
+                    let mut open = done.path.clone();
+                    if open.is_dir() {
+                        assert_eq!(done.path.file_name().unwrap(), "Stuff pieces");
+                        sizes(&open, piece.unwrap());
+                        // Any piece will do as the starting point; take the last.
+                        let last = names(&open).into_iter().rfind(|n| !n.ends_with(".txt")).unwrap();
+                        open = open.join(last);
+                    }
+                    let out = match password {
+                        Some(p) => decrypt(&open, &pw(p), true, &go()).expect(&what).path,
+                        None => extract(&open, &go()).expect(&what).path,
+                    };
+                    if password.is_some() && done.path.is_dir() {
+                        assert_eq!(names(&done.path).len(), 1, "{what}: pieces and checklist deleted");
+                    }
+                    let after = snapshot(&out);
+                    // A lone encrypted folder comes back as itself, everything else inside "Stuff".
+                    let expected: BTreeMap<_, _> = if !many && password.is_some() {
+                        assert_eq!(out.file_name().unwrap(), "Pics", "{what}");
+                        before.iter().filter_map(|(k, v)| Some((k.strip_prefix("Pics").ok()?.into(), v.clone()))).collect()
+                    } else {
+                        before
+                    };
+                    assert_eq!(after, expected, "{what}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn separate_zips_open_alone_and_respect_the_limit() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("Pics");
+    fs::create_dir_all(src.join("empty")).unwrap();
+    for i in 0..10 {
+        fs::write(src.join(format!("{i}.jpg")), &bytes(40_000 + i)[i..]).unwrap();
+    }
+    let o = options("Pics", Some(100_000), Style::Separate, None, true);
+    let done = pack(&[src], &o, &go()).unwrap();
+    assert!(done.warning.is_none());
+    sizes(&done.path, 100_000);
+    let zips = names(&done.path);
+    assert_eq!(zips.len(), 5, "two per zip: {zips:?}");
+    let mut total = 0;
+    for z in zips {
+        let out = extract(&done.path.join(z), &go()).unwrap().path;
+        total += snapshot(&out).values().flatten().count();
+    }
+    assert_eq!(total, 10);
+}
+
+#[test]
+fn a_too_large_file_falls_back_to_numbered_pieces() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("big.bin");
+    fs::write(&src, bytes(50_000)).unwrap();
+    let done = pack(&[src], &options("big", Some(20_000), Style::Separate, None, false), &go()).unwrap();
+    assert!(done.warning.unwrap().contains("numbered pieces"));
+    assert_eq!(
+        names(&done.path),
+        ["big.zip.001", "big.zip.002", "big.zip.003", "big.zip.checklist.txt"]
+    );
+}
+
+#[test]
+fn split_and_join() {
+    for cut in [Cut::Numbered, Cut::Rasher] {
+        for len in [2001, 4000, 4001, 25_000] {
+            let t = tempfile::tempdir().unwrap();
+            let src = t.path().join("film.mp4");
+            fs::write(&src, bytes(len)).unwrap();
+            let done = split_file(&src, 2000, cut, true, &go()).unwrap();
+            assert!(!src.exists());
+            sizes(&done.path, 2000);
+            let piece = names(&done.path).into_iter().find(|n| !n.ends_with(".txt")).unwrap();
+            let joined = join(&done.path.join(piece), &go()).unwrap();
+            assert!(joined.warning.is_none());
+            assert_eq!(joined.path.file_name().unwrap(), "film.mp4");
+            assert_eq!(fs::read(joined.path).unwrap(), bytes(len));
+        }
+    }
+}
+
+#[test]
+fn missing_damaged_and_swapped_pieces_are_named() {
+    for cut in [Cut::Numbered, Cut::Rasher] {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("film.mp4");
+        fs::write(&src, bytes(9000)).unwrap();
+        let dir = split_file(&src, 2000, cut, false, &go()).unwrap().path;
+        let p: Vec<_> = names(&dir).into_iter().filter(|n| !n.ends_with(".txt")).map(|n| dir.join(n)).collect();
+        let err = |from: &Path| format!("{:#}", join(from, &go()).unwrap_err());
+
+        for gone in [0, 2, p.len() - 1] {
+            let data = fs::read(&p[gone]).unwrap();
+            fs::remove_file(&p[gone]).unwrap();
+            let from = &p[if gone == 0 { 1 } else { 0 }];
+            assert_eq!(err(from), format!("Piece {} of {} is missing", gone + 1, p.len()));
+            fs::write(&p[gone], data).unwrap();
+        }
+        let good = fs::read(&p[2]).unwrap();
+        let mut bad = good.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        fs::write(&p[2], bad).unwrap();
+        assert!(err(&p[0]).contains("Damaged piece(s): 3 of"), "{}", err(&p[0]));
+        fs::write(&p[2], &good[..good.len() - 1]).unwrap();
+        assert!(err(&p[0]).to_lowercase().contains("damaged"));
+        fs::write(&p[2], good).unwrap();
+
+        // Names swapped: numbered pieces must notice, Rasher pieces must not care.
+        let tmp = dir.join("x");
+        fs::rename(&p[0], &tmp).unwrap();
+        fs::rename(&p[1], &p[0]).unwrap();
+        fs::rename(&tmp, &p[1]).unwrap();
+        match cut {
+            Cut::Numbered => assert!(err(&p[0]).contains("1, 2 of")),
+            Cut::Rasher => {
+                fs::rename(&p[3], dir.join("holiday.rasher")).unwrap();
+                let out = join(&p[0], &go()).unwrap().path;
+                assert_eq!(fs::read(out).unwrap(), bytes(9000));
+            }
+        }
+        assert!(names(&dir).iter().all(|n| !n.starts_with(".rasher-")), "no leftovers");
+    }
+}
+
+#[test]
+fn pieces_without_a_checklist_join_with_a_warning() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("f.bin");
+    fs::write(&src, bytes(5000)).unwrap();
+    let dir = split_file(&src, 2000, Cut::Numbered, false, &go()).unwrap().path;
+    fs::remove_file(dir.join("f.bin.checklist.txt")).unwrap();
+    let done = join(&dir.join("f.bin.002"), &go()).unwrap();
+    assert!(done.warning.unwrap().contains("no checklist"));
+    assert_eq!(fs::read(done.path).unwrap(), bytes(5000));
+}
+
+#[test]
+fn ordinary_files_are_not_mistaken_for_pieces() {
+    let t = tempfile::tempdir().unwrap();
+    for n in ["log.123", "fake.rasher", "a.txt"] {
+        fs::write(t.path().join(n), "x").unwrap();
+        assert!(payload_name(&t.path().join(n)).is_none(), "{n}");
+        assert!(join(&t.path().join(n), &go()).is_err());
+    }
+}
+
+#[test]
+fn unsafe_names_are_refused() {
+    for bad in ["", " ", "a/b", "..", "a\\b", "C:x", "x.", "x ", "a\nb"] {
+        assert!(check_name(bad).is_err(), "{bad:?}");
+    }
+    check_name("My Photos 2026.zip").unwrap();
+}
+
+#[test]
+fn too_many_pieces_is_an_error_and_leaves_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("f.bin");
+    File::create(&src).unwrap().set_len(1024 * 10_050).unwrap();
+    let e = split_file(&src, 1024, Cut::Numbered, true, &go()).unwrap_err();
+    assert!(e.to_string().contains("larger size"));
+    assert_eq!(names(t.path()), ["f.bin"]);
 }
